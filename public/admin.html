@@ -436,6 +436,18 @@
             <div><label for="settings-timeouts-latestGracePeriod" class="block text-sm font-medium mb-1">最新添加宽恕期 (ms)</label><input id="settings-timeouts-latestGracePeriod" type="number" v-model.number="settings.timeouts.latestGracePeriod" min="0" max="30000" step="500" class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none"></div>
           </div>
         </div>
+      <section class="card p-4 md:p-5 flex flex-wrap items-center justify-between gap-4" aria-label="ID 映射维护">
+        <div>
+          <h3 class="font-semibold">ID 映射数据库</h3>
+          <p class="text-sm text-slate-500 mt-1">重置并压缩数据库；会清空持久化 ID 映射并创建备份，观看进度及其他本地数据会保留，客户端旧缓存 ID 可能失效需刷新。</p>
+          <p v-if="mappingRebuildError" role="alert" class="text-sm text-red-600 mt-2">{{ mappingRebuildError }}</p>
+          <p v-else-if="mappingRebuildSuccess" role="status" class="text-sm text-green-700 mt-2">{{ mappingRebuildSuccess }}</p>
+        </div>
+        <button type="button" @click="rebuildIDMappings" :disabled="mappingRebuildPending || !stats.idMappings || !stats.idMappings.persistent"
+          class="bg-white border border-slate-300 px-4 py-2 rounded-lg text-sm font-medium hover:bg-slate-50 disabled:opacity-50">
+          {{ mappingRebuildPending ? '正在重建…' : '重建 ID 映射' }}
+        </button>
+      </section>
         <div class="save-bar">
           <span class="mr-auto text-slate-500 text-xs">保存本页所有设置</span>
           <button @click="saveSettings" :disabled="!settingsLoadedOnce || settingsLoadState !== 'loaded'" class="btn-primary px-8 py-2.5 rounded-xl font-bold disabled:opacity-50 disabled:cursor-not-allowed">保存修改</button><span v-if="saveSuccess" role="status" class="text-green-600 text-sm flex items-center space-x-1"><i data-lucide="check-circle" class="w-4 h-4"></i><span>保存成功！</span></span></div>

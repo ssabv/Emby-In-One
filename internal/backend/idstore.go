@@ -47,10 +47,12 @@ type imageSourceEntry struct {
 const activeStreamTTL = 4 * time.Hour
 
 type IDStore struct {
-	mu         sync.RWMutex
-	db         *sqliteDB
-	persistent bool
-	logger     *Logger
+	mu            sync.RWMutex
+	db            *sqliteDB
+	dataDir       string
+	dbPath        string
+	persistent    bool
+	logger        *Logger
 
 	serverNumbers       map[string]serverNumber
 	serverIDs           []string
@@ -99,6 +101,8 @@ func newIDStoreWithProfile(dataDir string, logger *Logger, p resourceProfile, up
 	}
 
 	store := &IDStore{
+		dataDir:             dataDir,
+		dbPath:              filepath.Join(dataDir, "mappings.db"),
 		logger:              logger,
 		virtualToOriginal:   map[string]*idEntry{},
 		originalToVirtual:   map[string]string{},
@@ -112,7 +116,7 @@ func newIDStoreWithProfile(dataDir string, logger *Logger, p resourceProfile, up
 	if p.images < imageSourceMaxEntries {
 		store.imageOrder = newImageSourceOrder(p.images)
 	}
-	dbPath := filepath.Join(dataDir, "mappings.db")
+	dbPath := store.dbPath
 	// Pre-create the database (and its journal siblings) with owner-only mode so a
 	// permissive umask cannot leave a readable window before openSQLite runs.
 	if err := ensurePrivateDatabaseFile(dbPath); err != nil {

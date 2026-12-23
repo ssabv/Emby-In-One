@@ -25,8 +25,8 @@ type showPageEvent struct {
 }
 
 // Request-owned, bounded parallel reads. Pages are published as soon as they
-// arrive, so a later timeout cannot erase their prefix. Only the handler merges
-// identities or filters policy; workers never mutate response state.
+// arrive, so a later timeout cannot erase their prefix. Workers validate raw
+// page identities; only the handler merges items or filters policy.
 func (a *App) collectShowPages(r *http.Request, instances []seriesInstance, suffix string, base url.Values) ([]showInstancePage, showListAvailability) {
 	cfg := a.ConfigStore.Snapshot()
 	timeout := time.Duration(cfg.Timeouts.Global) * time.Millisecond
@@ -70,11 +70,16 @@ func (a *App) collectShowPages(r *http.Request, instances []seriesInstance, suff
 				inst := instances[index]
 				query, skip, err := a.showInstanceQuery(ctx, reqCtx, inst, allInstances, base, budget)
 				if err == nil && !skip {
-					rows, complete, fetchErr := a.fetchShowPages(ctx, reqCtx, inst, "/Shows/"+inst.OriginalID+"/"+suffix, query, budget, func(page []map[string]any) {
-						events <- showPageEvent{index: index, rows: page}
+					var filteredRows []map[string]any
+					_, complete, fetchErr := a.fetchShowPages(ctx, reqCtx, inst, "/Shows/"+inst.OriginalID+"/"+suffix, query, budget, func(page []map[string]any) {
+						filtered := filterShowPageItems(page, inst, suffix, query)
+						filteredRows = append(filteredRows, filtered...)
+						if len(filtered) > 0 {
+							events <- showPageEvent{index: index, rows: filtered}
+						}
 					})
 					err = fetchErr
-					a.noteShowListResult(inst, suffix, query, len(rows), err)
+					a.noteShowListResult(inst, suffix, query, len(filteredRows), err)
 					// An episode scan that reached the upstream's end signal is the one
 					// place this request already holds the whole series, so the shared
 					// inventory is published here without a second read (design 6.3).
@@ -84,7 +89,7 @@ func (a *App) collectShowPages(r *http.Request, instances []seriesInstance, suff
 							// fetchShowPages independently scans from zero to the end.
 							// Remove only the client window, preserving all filters.
 							deleteQueryValues(query, "Limit", "StartIndex")
-							outcome.Published, outcome.Reason = a.publishScannedEpisodeInventory(ctx, inst, query, rows)
+							outcome.Published, outcome.Reason = a.publishScannedEpisodeInventory(ctx, inst, query, filteredRows)
 						} else {
 							outcome.Reason = "scan-incomplete"
 						}
@@ -213,8 +218,63 @@ func (a *App) lookupSeasonParent(ctx context.Context, reqCtx *RequestContext, cl
 	return parent, nil
 }
 
+func filterShowPageItems(page []map[string]any, inst seriesInstance, suffix string, query url.Values) []map[string]any {
+	expectedType := ""
+	switch suffix {
+	case "Seasons":
+		expectedType = "Season"
+	case "Episodes":
+		expectedType = "Episode"
+	}
+	querySeasonID := ""
+	if suffix == "Episodes" {
+		querySeasonID = queryValue(query, "SeasonId")
+	}
+	filtered := make([]map[string]any, 0, len(page))
+	for _, item := range page {
+		if item == nil {
+			continue
+		}
+		itemType, missingType, validType := showIdentityField(item, "Type")
+		if !validType || (expectedType != "" && !missingType && itemType != expectedType) {
+			continue
+		}
+		seriesID, missingSeries, validSeries := showIdentityField(item, "SeriesId")
+		if !validSeries || (!missingSeries && seriesID != inst.OriginalID) {
+			continue
+		}
+		seasonID, missingSeason, validSeason := showIdentityField(item, "SeasonId")
+		if !validSeason || (suffix == "Episodes" && !missingSeason && querySeasonID != "" && seasonID != querySeasonID) {
+			continue
+		}
+		if expectedType != "" && missingType {
+			item["Type"] = expectedType
+		}
+		if missingSeries {
+			item["SeriesId"] = inst.OriginalID
+		}
+		if suffix == "Episodes" && missingSeason && querySeasonID != "" {
+			item["SeasonId"] = querySeasonID
+		}
+		filtered = append(filtered, item)
+	}
+	return filtered
+}
+
+func showIdentityField(item map[string]any, key string) (value string, missing, valid bool) {
+	raw, exists := item[key]
+	if !exists || raw == nil {
+		return "", true, true
+	}
+	value, valid = raw.(string)
+	if !valid {
+		return "", false, false
+	}
+	return value, value == "", true
+}
+
 // Choose a season under this *physical series*, not the first season mapping
-// on the same server. Legacy cached mappings are confirmed when ambiguous.
+// on the same server. Legacy cached mappings are confirmed before use.
 func (a *App) showInstanceQuery(ctx context.Context, reqCtx *RequestContext, inst seriesInstance, instances []seriesInstance, base url.Values, budget *catalogRequestBudget) (url.Values, bool, error) {
 	query := cloneValues(base)
 	setQueryValue(query, "UserId", inst.Client.clientUserID())
@@ -228,15 +288,9 @@ func (a *App) showInstanceQuery(ctx context.Context, reqCtx *RequestContext, ins
 			candidates = append(candidates, pair)
 		}
 	}
-	copies := 0
-	for _, candidate := range instances {
-		if candidate.ServerID == inst.ServerID {
-			copies++
-		}
-	}
 	for _, pair := range candidates {
 		owns, known := a.IDStore.resourceParentMatches("season", pair.ServerID, pair.OriginalID, inst.OriginalID)
-		if owns || !known && copies == 1 && len(candidates) == 1 {
+		if owns {
 			setQueryValue(query, "SeasonId", pair.OriginalID)
 			return query, false, nil
 		}

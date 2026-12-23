@@ -108,6 +108,7 @@ createApp({
         {id:'themes', name:'主题管理', icon:'palette', summary:'管理 Web 媒体库的主题和默认外观。'}
       ],
       statusTime: '', statusError: false, statusLoading: false,
+      mappingRebuildPending: false, mappingRebuildError: '', mappingRebuildSuccess: '',
       nodeSearch: '', nodeState: 'all', userSearch: '', userState: 'all',
       stats: emptyStats(),
       upstreamList: [], proxyList: [],
@@ -367,6 +368,7 @@ createApp({
       this.upstreamList = []; this.proxyList = []; this.userList = []; this.logs = []; this.isLoadingLogs = false;
       this.stats = emptyStats();
       this.statusTime = ''; this.statusError = this.statusLoading = this.showSidebar = false;
+      this.mappingRebuildPending = false; this.mappingRebuildError = ''; this.mappingRebuildSuccess = '';
       this.nodeSearch = this.userSearch = ''; this.nodeState = this.userState = 'all';
       this.serverSearch = ''; this.serverState = 'all'; this.expandedServer = null; this.reorderPending = false;
       this.clientInfo = null;
@@ -445,6 +447,29 @@ createApp({
       }
       this.refreshClientInfo(signal);
       this.$nextTick(()=>lucide.createIcons());
+    },
+    async rebuildIDMappings() {
+      if (this.mappingRebuildPending || !confirm('重置 ID 映射数据库？此操作会清空持久化 ID 映射并创建备份，观看进度及其他本地数据会保留，客户端旧缓存 ID 可能失效需刷新。是否继续？')) return;
+      const epoch = this.sessionEpoch;
+      const token = localStorage.getItem('eio_admin_token');
+      this.mappingRebuildPending = true;
+      this.mappingRebuildError = '';
+      this.mappingRebuildSuccess = '';
+      try {
+        const result = await this.api('/admin/api/id-mappings/rebuild', { method: 'POST' });
+        if (this.staleSession(epoch) || localStorage.getItem('eio_admin_token') !== token) return;
+        if (!result || result.success !== true || !result.idMappings) throw new Error('服务器返回了无效结果');
+        this.stats = { ...this.stats, idMappings: result.idMappings };
+        this.mappingRebuildSuccess = `持久化 ID 映射已清空，观看进度保持不变。备份：${result.backupFile}`;
+      } catch (e) {
+        if (this.staleSession(epoch) || localStorage.getItem('eio_admin_token') !== token) return;
+        this.mappingRebuildError = e.message || '重建 ID 映射失败';
+      } finally {
+        if (!this.staleSession(epoch) && localStorage.getItem('eio_admin_token') === token) {
+          this.mappingRebuildPending = false;
+          this.$nextTick(() => lucide.createIcons());
+        }
+      }
     },
     async refreshClientInfo(signal) {
       const epoch = this.sessionEpoch;
