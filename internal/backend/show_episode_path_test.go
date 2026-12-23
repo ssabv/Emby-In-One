@@ -49,7 +49,7 @@ func TestEpisodesSeasonInSeriesPath(t *testing.T) {
 			if q.Get("SeasonId") != "s2" || q.Has("seasonId") || q.Get("UserId") != "up" {
 				t.Errorf("wrong upstream filter: %v", q)
 			}
-			_, _ = io.WriteString(w, `{"Items":[{"Id":"ep","Type":"Episode","SeriesId":"series","SeasonId":"s2","ParentIndexNumber":2,"IndexNumber":1}],"TotalRecordCount":1}`)
+			_, _ = io.WriteString(w, `{"Items":[{"Id":"ep","ParentIndexNumber":2,"IndexNumber":1}],"TotalRecordCount":1}`)
 		default:
 			t.Errorf("unexpected lookup: %s", r.URL.Path)
 			w.WriteHeader(404)
@@ -69,15 +69,108 @@ func TestEpisodesSeasonInSeriesPath(t *testing.T) {
 		w := httptest.NewRecorder()
 		app.handleShowsEpisodes(w, r)
 		var got struct {
-			Items            []struct{ SeriesId, SeasonId string }
+			Items            []struct{ Type, SeriesId, SeasonId string }
 			TotalRecordCount int
 		}
-		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.TotalRecordCount != 1 || len(got.Items) != 1 || got.Items[0].SeriesId != series || got.Items[0].SeasonId != season {
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.TotalRecordCount != 1 || len(got.Items) != 1 || got.Items[0].Type != "Episode" || got.Items[0].SeriesId != series || got.Items[0].SeasonId != season {
 			t.Fatalf("incorrect episode list %d: %s", w.Code, w.Body)
 		}
 	}
 	if lookups.Load() != 1 {
 		t.Fatalf("season metadata lookups=%d want 1", lookups.Load())
+	}
+}
+
+func TestUniqueSeasonCandidateStillConfirmsSeriesParent(t *testing.T) {
+	var lookups atomic.Int32
+	app := newShowPathTestApp(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/Users/up/Items/s2" {
+			t.Errorf("unexpected lookup: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		lookups.Add(1)
+		_, _ = io.WriteString(w, `{"Id":"s2","Type":"Season","SeriesId":"different-series"}`)
+	})
+	season := app.IDStore.GetOrCreateVirtualID("s2", "catalog")
+	inst := seriesInstance{ServerID: "catalog", OriginalID: "series", Client: app.Upstream.ClientByID("catalog")}
+	_, skip, err := app.showInstanceQuery(context.Background(), nil, inst, []seriesInstance{inst}, url.Values{"SeasonId": {season}}, newCatalogRequestBudget())
+	if err != nil || !skip {
+		t.Fatalf("unconfirmed season owner must be skipped: skip=%v error=%v", skip, err)
+	}
+	if got := lookups.Load(); got != 1 {
+		t.Fatalf("season parent lookup count=%d want 1", got)
+	}
+}
+
+func TestShowSeasonIdentityUsesPageInstance(t *testing.T) {
+	app := newShowPathTestApp(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/Items":
+			_, _ = io.WriteString(w, `{"Items":[{"Id":"series","Type":"Series","Name":"Show"}]}`)
+		case "/Shows/series/Seasons":
+			_, _ = io.WriteString(w, `{"Items":[{"Id":"s2","IndexNumber":2}],"TotalRecordCount":1}`)
+		default:
+			t.Errorf("unexpected lookup: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	series := app.IDStore.GetOrCreateVirtualID("series", "catalog")
+	r := showPathRequest("/Shows/" + series + "/Seasons")
+	r.SetPathValue("seriesId", series)
+	w := httptest.NewRecorder()
+	app.handleShowsSeasons(w, r)
+	var got struct {
+		Items []struct {
+			Type     string
+			SeriesId string
+		}
+	}
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil || len(got.Items) != 1 || got.Items[0].Type != "Season" || got.Items[0].SeriesId != series {
+		t.Fatalf("season identity was not normalized to its page instance: %d %s", w.Code, w.Body)
+	}
+	if matches, known := app.IDStore.resourceParentMatches("season", "catalog", "s2", "series"); !matches || !known {
+		t.Fatalf("season parent relation not registered from the page instance: match=%v known=%v", matches, known)
+	}
+}
+
+func TestCollectShowPagesFiltersMismatchedEpisodeIdentity(t *testing.T) {
+	app := newShowPathTestApp(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/Shows/series/Episodes" || r.URL.Query().Get("SeasonId") != "season-physical" {
+			t.Errorf("unexpected episode request: %s?%s", r.URL.Path, r.URL.RawQuery)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = io.WriteString(w, `{"Items":[
+			{"Id":"wrong-series","Type":"Episode","SeriesId":"other-series","SeasonId":"season-physical","ParentIndexNumber":1,"IndexNumber":1},
+			{"Id":"wrong-type","Type":"Season","SeriesId":"series","SeasonId":"season-physical","ParentIndexNumber":1,"IndexNumber":2},
+			{"Id":"wrong-season","Type":"Episode","SeriesId":"series","SeasonId":"other-season","ParentIndexNumber":1,"IndexNumber":3},
+			{"Id":"missing-identity","ParentIndexNumber":1,"IndexNumber":4}
+		],"TotalRecordCount":4}`)
+	})
+	series := app.IDStore.GetOrCreateVirtualID("series", "catalog")
+	season := app.IDStore.GetOrCreateVirtualID("season-physical", "catalog")
+	app.IDStore.RegisterResourceParent("season", "catalog", "season-physical", "series")
+	inst := seriesInstance{ServerID: "catalog", OriginalID: "series", Client: app.Upstream.ClientByID("catalog")}
+	r := showPathRequest("/Shows/" + series + "/Episodes?SeasonId=" + url.QueryEscape(season))
+	pages, _ := app.collectShowPages(r, []seriesInstance{inst}, "Episodes", r.URL.Query())
+	if len(pages) != 1 || len(pages[0].rows) != 1 {
+		t.Fatalf("filtered page rows=%d, want one kept row: %#v", len(pages), pages)
+	}
+	kept := pages[0].rows[0]
+	if itemText(kept, "Id") != "missing-identity" || itemText(kept, "Type") != "Episode" || itemText(kept, "SeriesId") != "series" || itemText(kept, "SeasonId") != "season-physical" {
+		t.Fatalf("missing identity fields were not filled from the page query: %#v", kept)
+	}
+	batch := app.IDStore.beginWriteBatch()
+	app.registerShowIdentities(pages[0].rows, inst.ServerID, true, map[string]string{}, batch)
+	batch.commit()
+	for _, id := range []string{"wrong-series", "wrong-type", "wrong-season"} {
+		if got := app.IDStore.existingVirtualID(id, "catalog"); got != "" {
+			t.Errorf("filtered episode %q was mapped to %q", id, got)
+		}
+	}
+	if got := app.IDStore.existingVirtualID("missing-identity", "catalog"); got == "" {
+		t.Fatal("valid row with missing identity fields did not reach identity registration")
 	}
 }
 

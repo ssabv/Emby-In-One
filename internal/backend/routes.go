@@ -41,6 +41,7 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("POST /admin/api/logout", a.withContext(a.requireAuth(a.handleAdminLogout)))
 	mux.HandleFunc("GET /admin/api/client-info", a.withContext(a.requireAdmin(a.handleAdminClientInfo)))
 	mux.HandleFunc("GET /admin/api/status", a.withContext(a.requireAdmin(a.handleAdminStatus)))
+	mux.HandleFunc("POST /admin/api/id-mappings/rebuild", a.withAdminMutation(a.withContext(a.requireAdmin(a.handleAdminIDMappingsRebuild))))
 	mux.HandleFunc("GET /admin/api/upstream", a.withContext(a.requireAdmin(a.handleAdminUpstreamList)))
 	mux.HandleFunc("POST /admin/api/upstream", a.withAdminMutation(a.withContext(a.requireAdmin(a.handleAdminUpstreamCreate))))
 	mux.HandleFunc("PUT /admin/api/upstream/{id}", a.withAdminMutation(a.withContext(a.requireAdmin(a.handleAdminUpstreamUpdate))))
