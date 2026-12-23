@@ -24,12 +24,13 @@ func (a *App) registerLibraryAndImageRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /Library/SelectableRemoteLibraries", a.withContext(a.requireAuth(a.handleLibrarySelectableRemoteLibraries)))
 	mux.HandleFunc("GET /Library/MediaFolders", a.withContext(a.requireAuth(a.handleLibraryMediaFolders)))
 	mux.HandleFunc("GET /Items/Prefixes", a.withContext(a.requireAuth(a.handleItemsPrefixes)))
-	for _, endpoint := range []string{"Genres", "MusicGenres", "Studios", "Persons", "Artists", "Artists/AlbumArtists"} {
+	for _, endpoint := range []string{"Genres", "MusicGenres", "Studios", "Persons", "Artists", "Artists/AlbumArtists", "Years", "Tags", "OfficialRatings"} {
 		current := endpoint
 		mux.HandleFunc("GET /"+current, a.withContext(a.requireAuth(func(w http.ResponseWriter, r *http.Request) {
 			a.handleLibraryTaxonomy(w, r, current)
 		})))
 	}
+	mux.HandleFunc("GET /Shows/Upcoming", a.withContext(a.requireAuth(func(w http.ResponseWriter, r *http.Request) { a.handleLibraryTaxonomy(w, r, "Shows/Upcoming") })))
 	mux.HandleFunc("GET /Shows/{seriesId}/Seasons", gzipResponse(a.withContext(a.requireAuth(a.handleShowsSeasons))))
 	mux.HandleFunc("GET /Shows/{seriesId}/Episodes", gzipResponse(a.withContext(a.requireAuth(a.handleShowsEpisodes))))
 	mux.HandleFunc("GET /Search/Hints", gzipResponse(a.withContext(a.requireAuth(a.handleSearchHints))))
@@ -297,12 +298,22 @@ func (a *App) handleShowsEpisodes(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) collectShowEpisodes(r *http.Request, resolved *routeResolution) ([]map[string]any, showListAvailability) {
 	reqCtx := requestContextFrom(r.Context())
+	seriesID := r.PathValue("seriesId")
+	query := r.URL.Query()
+	budget := requestCatalogBudget(reqCtx)
+	// Yamby may send /Shows/{seasonId}/Episodes, with or without SeasonId.
+	// Keep the original path for paging and scope the upstream read to this season.
+	if parent := a.episodePathParent(r, resolved, budget); parent != "" {
+		setQueryValue(query, "SeasonId", seriesID)
+		seriesID = a.IDStore.GetOrCreateVirtualID(parent, resolved.ServerID)
+	}
 	// Complete the route series' identity before the candidate server set is
 	// collected: a copy only provider ids reveal would otherwise be missing from
 	// the episode merge (design §3.1).
-	seriesResolution := a.ensureSeriesRouteIdentity(r.Context(), reqCtx, r.PathValue("seriesId"), requestCatalogBudget(reqCtx))
-	if refreshed, status := a.resolveRouteForRequest(reqCtx, r.PathValue("seriesId")); status == 0 {
-		resolved = refreshed
+	seriesResolution := a.ensureSeriesRouteIdentity(r.Context(), reqCtx, seriesID, budget)
+	resolved, status := a.resolveRouteForRequest(reqCtx, seriesID)
+	if status != 0 || resolved == nil {
+		return nil, showListAvailability{incomplete: true}
 	}
 	instances := a.collectAllowedInstances(reqCtx, resolved)
 	cfg := a.ConfigStore.Snapshot()
@@ -312,7 +323,7 @@ func (a *App) collectShowEpisodes(r *http.Request, resolved *routeResolution) ([
 	merged := map[string]*indexedItem{}
 	var unkeyed []indexedItem
 	identities := map[string]string{}
-	pages, availability := a.collectShowPages(r, instances, "Episodes", r.URL.Query())
+	pages, availability := a.collectShowPages(r, instances, "Episodes", query)
 	for _, page := range pages {
 		inst, rows := page.instance, page.rows
 		a.registerShowIdentities(rows, inst.ServerID, true, identities, batch)

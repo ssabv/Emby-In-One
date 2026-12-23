@@ -17,10 +17,11 @@ type showInstancePage struct {
 }
 
 type showPageEvent struct {
-	index int
-	rows  []map[string]any
-	done  bool
-	err   error
+	index   int
+	rows    []map[string]any
+	done    bool
+	skipped bool
+	err     error
 }
 
 // Request-owned, bounded parallel reads. Pages are published as soon as they
@@ -91,7 +92,7 @@ func (a *App) collectShowPages(r *http.Request, instances []seriesInstance, suff
 					}
 				}
 				<-slots
-				events <- showPageEvent{index: index, done: true, err: err}
+				events <- showPageEvent{index: index, done: true, skipped: skip, err: err}
 			}
 		}()
 	}
@@ -119,8 +120,8 @@ func (a *App) collectShowPages(r *http.Request, instances []seriesInstance, suff
 		}
 		if event.done {
 			received++
-			state.confirmed = state.confirmed || event.err == nil
-			state.incomplete = state.incomplete || event.err != nil
+			state.confirmed = state.confirmed || (!event.skipped && event.err == nil)
+			state.incomplete = state.incomplete || event.skipped || event.err != nil
 			if event.err != nil && a.Logger != nil {
 				status := 0
 				if response, ok := asUpstreamResponseError(event.err); ok {
@@ -159,6 +160,59 @@ drain:
 	}
 }
 
+// episodePathParent translates a season in the series slot. Reuse the ownership
+// recorded before DTO rewriting. A normal series already identified by the
+// seasons page also needs no additional upstream request.
+func (a *App) episodePathParent(r *http.Request, route *routeResolution, budget *catalogRequestBudget) string {
+	parents := a.IDStore.resourceParentIDs("season", route.ServerID, route.OriginalID)
+	if len(parents) == 1 && parents[0] != route.OriginalID {
+		return parents[0]
+	}
+	key := seriesIdentityKey{serverID: route.ServerID, originalID: route.OriginalID}
+	cacheKey := seriesMetadataCacheKey(key, seriesIdentityViewDigest(a, route.Client))
+	if entry, ok := a.seriesMetadata.lookup(cacheKey, time.Now()); ok && entry.status == seriesMetadataCachePositive {
+		return ""
+	}
+	parent, _ := a.lookupSeasonParent(r.Context(), requestContextFrom(r.Context()), route.Client, route.OriginalID, budget)
+	return parent
+}
+
+func (a *App) lookupSeasonParent(ctx context.Context, reqCtx *RequestContext, client *UpstreamClient, id string, budget *catalogRequestBudget) (string, error) {
+	if !budget.tryAcquire() {
+		return "", errParentalBudgetExhausted
+	}
+	itemPath := "/Items/" + url.PathEscape(id)
+	path := itemPath
+	query := url.Values{"Fields": {"Type,SeriesId,ParentId"}}
+	if userID := client.clientUserID(); userID != "" {
+		path = "/Users/" + url.PathEscape(userID) + path
+		query.Set("UserId", userID)
+	}
+	payload, err := client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, path, query, nil)
+	if response, ok := asUpstreamResponseError(err); path != itemPath && ok && (response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusMethodNotAllowed) {
+		if !budget.tryAcquire() {
+			return "", errParentalBudgetExhausted
+		}
+		payload, err = client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, itemPath, query, nil)
+	}
+	if err != nil {
+		return "", err
+	}
+	item, ok := payload.(map[string]any)
+	if !ok || itemText(item, "Id") != id || itemText(item, "Type") != "Season" {
+		return "", nil
+	}
+	parent := itemText(item, "SeriesId")
+	if parent == "" {
+		parent = itemText(item, "ParentId")
+	}
+	if parent == "" || parent == id {
+		return "", nil
+	}
+	a.IDStore.RegisterResourceParent("season", client.ID, id, parent)
+	return parent, nil
+}
+
 // Choose a season under this *physical series*, not the first season mapping
 // on the same server. Legacy cached mappings are confirmed when ambiguous.
 func (a *App) showInstanceQuery(ctx context.Context, reqCtx *RequestContext, inst seriesInstance, instances []seriesInstance, base url.Values, budget *catalogRequestBudget) (url.Values, bool, error) {
@@ -189,22 +243,21 @@ func (a *App) showInstanceQuery(ctx context.Context, reqCtx *RequestContext, ins
 		if known {
 			continue
 		}
-		if !budget.tryAcquire() {
-			return nil, false, errParentalBudgetExhausted
-		}
-		payload, err := inst.Client.RequestJSON(ctx, reqCtx, a.Identity, http.MethodGet, "/Items/"+url.PathEscape(pair.OriginalID), url.Values{"Fields": {"SeriesId"}}, nil)
+		parent, err := a.lookupSeasonParent(ctx, reqCtx, inst.Client, pair.OriginalID, budget)
 		if err != nil {
 			return nil, false, err
 		}
-		if item, ok := payload.(map[string]any); ok && itemText(item, "SeriesId") != "" {
-			a.IDStore.RegisterResourceParent("season", pair.ServerID, pair.OriginalID, itemText(item, "SeriesId"))
-			if itemText(item, "SeriesId") == inst.OriginalID {
-				setQueryValue(query, "SeasonId", pair.OriginalID)
-				return query, false, nil
-			}
-		} else {
+		if parent == "" {
 			return nil, false, fmt.Errorf("season parent could not be confirmed")
 		}
+		if parent == inst.OriginalID {
+			setQueryValue(query, "SeasonId", pair.OriginalID)
+			return query, false, nil
+		}
+	}
+	if len(candidates) == 0 {
+		// Removing the filter here would mix in every season of other copies.
+		return nil, true, nil
 	}
 	// The season is only mapped under a stale id of this series: find it again
 	// under the copy that replaced it (docs/stale-series-copy-repair.md).
