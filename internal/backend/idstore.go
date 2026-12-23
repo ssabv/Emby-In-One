@@ -47,12 +47,12 @@ type imageSourceEntry struct {
 const activeStreamTTL = 4 * time.Hour
 
 type IDStore struct {
-	mu            sync.RWMutex
-	db            *sqliteDB
-	dataDir       string
-	dbPath        string
-	persistent    bool
-	logger        *Logger
+	mu         sync.RWMutex
+	db         *sqliteDB
+	dataDir    string
+	dbPath     string
+	persistent bool
+	logger     *Logger
 
 	serverNumbers       map[string]serverNumber
 	serverIDs           []string
