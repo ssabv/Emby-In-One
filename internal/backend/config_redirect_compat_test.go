@@ -5,33 +5,39 @@ import (
 	"testing"
 )
 
-func TestParseConfigYAMLIgnoresLegacyDirectRedirect(t *testing.T) {
+func TestParseConfigYAMLMigratesLegacyDirectRedirect(t *testing.T) {
 	tests := []struct {
 		name            string
 		directRedirect  string
 		followRedirects string
+		playbackMode    string
+		wantMode        string
 		wantFollow      bool
 	}{
-		{name: "legacy true with default follow setting", directRedirect: "true", wantFollow: true},
-		{name: "legacy false with default follow setting", directRedirect: "false", wantFollow: true},
-		{name: "legacy true with follow disabled", directRedirect: "true", followRedirects: "false", wantFollow: false},
-		{name: "legacy false with follow disabled", directRedirect: "false", followRedirects: "false", wantFollow: false},
+		{name: "legacy true", directRedirect: "true", wantMode: "redirect", wantFollow: true},
+		{name: "legacy false", directRedirect: "false", wantFollow: true},
+		{name: "legacy true with follow disabled", directRedirect: "true", followRedirects: "false", wantMode: "redirect", wantFollow: false},
+		{name: "explicit mode wins", directRedirect: "true", playbackMode: "proxy", wantMode: "proxy", wantFollow: true},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			raw := "upstream:\n  - name: test\n    url: http://example.test\n"
-			if tt.followRedirects != "" {
-				raw += "    followRedirects: " + tt.followRedirects + "\n"
+			lines := []string{"upstream:", "  - name: test", "    url: http://example.test"}
+			if tt.playbackMode != "" {
+				lines = append(lines, "    playbackMode: "+tt.playbackMode)
 			}
-			raw += "    directRedirect: " + tt.directRedirect + "\n"
-
-			cfg, err := parseConfigYAML(raw)
+			if tt.followRedirects != "" {
+				lines = append(lines, "    followRedirects: "+tt.followRedirects)
+			}
+			lines = append(lines, "    directRedirect: "+tt.directRedirect)
+			cfg, err := parseConfigYAML(strings.Join(lines, string(rune(10))))
 			if err != nil {
 				t.Fatalf("parseConfigYAML() error = %v", err)
 			}
 			if len(cfg.Upstream) != 1 {
 				t.Fatalf("parsed %d upstreams, want 1", len(cfg.Upstream))
+			}
+			if got := cfg.Upstream[0].PlaybackMode; got != tt.wantMode {
+				t.Errorf("PlaybackMode = %q, want %q", got, tt.wantMode)
 			}
 			if got := cfg.Upstream[0].FollowRedirects; got != tt.wantFollow {
 				t.Errorf("FollowRedirects = %t, want %t", got, tt.wantFollow)
@@ -40,42 +46,47 @@ func TestParseConfigYAMLIgnoresLegacyDirectRedirect(t *testing.T) {
 	}
 }
 
-func TestConfigYAMLRoundTripKeepsFollowRedirectsCanonical(t *testing.T) {
+func TestConfigYAMLRoundTripMigratesLegacyDirectRedirect(t *testing.T) {
 	tests := []struct {
 		name            string
+		playbackMode    string
 		followRedirects string
+		wantMode        string
 		wantFollow      bool
-		wantSerialized  string
 	}{
-		{name: "enabled by default", followRedirects: "true", wantFollow: true},
-		{name: "explicitly disabled", followRedirects: "false", wantFollow: false, wantSerialized: "    followRedirects: false\n"},
+		{name: "legacy redirect", followRedirects: "true", wantMode: "redirect", wantFollow: true},
+		{name: "explicit mode wins", playbackMode: "proxy", followRedirects: "false", wantMode: "proxy", wantFollow: false},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			raw := "upstream:\n  - name: test\n    url: http://example.test\n    followRedirects: " + tt.followRedirects + "\n    directRedirect: true\n"
-			cfg, err := parseConfigYAML(raw)
+			lines := []string{"upstream:", "  - name: test", "    url: http://example.test"}
+			if tt.playbackMode != "" {
+				lines = append(lines, "    playbackMode: "+tt.playbackMode)
+			}
+			lines = append(lines, "    followRedirects: "+tt.followRedirects, "    directRedirect: true")
+			cfg, err := parseConfigYAML(strings.Join(lines, string(rune(10))))
 			if err != nil {
 				t.Fatalf("parseConfigYAML() error = %v", err)
 			}
-
 			serialized := renderConfigYAML(cfg)
 			if strings.Contains(serialized, "directRedirect:") {
-				t.Errorf("serialized config retained legacy directRedirect key:\n%s", serialized)
+				t.Errorf("serialized config retained legacy directRedirect key: %s", serialized)
 			}
-			if got := strings.Contains(serialized, "    followRedirects: false\n"); got != (tt.wantSerialized != "") {
-				t.Errorf("serialized followRedirects presence = %t, want %t", got, tt.wantSerialized != "")
+			if !strings.Contains(serialized, "    playbackMode: '"+tt.wantMode+"'") {
+				t.Errorf("serialized config omitted playbackMode %q: %s", tt.wantMode, serialized)
 			}
-			if tt.wantSerialized != "" && !strings.Contains(serialized, tt.wantSerialized) {
-				t.Errorf("serialized config missing canonical setting %q:\n%s", tt.wantSerialized, serialized)
+			if got := strings.Contains(serialized, "    followRedirects: false"); got != !tt.wantFollow {
+				t.Errorf("serialized followRedirects presence = %t, want %t", got, !tt.wantFollow)
 			}
-
 			roundTripped, err := parseConfigYAML(serialized)
 			if err != nil {
 				t.Fatalf("parseConfigYAML(round trip) error = %v", err)
 			}
 			if len(roundTripped.Upstream) != 1 {
 				t.Fatalf("round trip parsed %d upstreams, want 1", len(roundTripped.Upstream))
+			}
+			if got := roundTripped.Upstream[0].PlaybackMode; got != tt.wantMode {
+				t.Errorf("round-trip PlaybackMode = %q, want %q", got, tt.wantMode)
 			}
 			if got := roundTripped.Upstream[0].FollowRedirects; got != tt.wantFollow {
 				t.Errorf("round-trip FollowRedirects = %t, want %t", got, tt.wantFollow)
@@ -84,25 +95,33 @@ func TestConfigYAMLRoundTripKeepsFollowRedirectsCanonical(t *testing.T) {
 	}
 }
 
-func TestAdminDirectRedirectIsLegacyAliasForFollowRedirects(t *testing.T) {
+func TestAdminDirectRedirectMigratesToPlaybackMode(t *testing.T) {
 	legacyTrue, legacyFalse, followFalse, followTrue := true, false, false, true
+	playbackProxy, playbackEmpty := "proxy", ""
 	tests := []struct {
-		name string
-		body adminUpstreamInput
-		want bool
+		name        string
+		body        adminUpstreamInput
+		initialMode string
+		wantMode    string
+		wantFollow  bool
 	}{
-		{name: "legacy enabled", body: adminUpstreamInput{DirectRedirect: &legacyTrue}, want: true},
-		{name: "legacy disabled", body: adminUpstreamInput{DirectRedirect: &legacyFalse}, want: false},
-		{name: "canonical field takes precedence", body: adminUpstreamInput{DirectRedirect: &legacyTrue, FollowRedirects: &followFalse}, want: false},
-		{name: "canonical enabled", body: adminUpstreamInput{FollowRedirects: &followTrue}, want: true},
+		{name: "legacy enabled", body: adminUpstreamInput{DirectRedirect: &legacyTrue}, wantMode: "redirect", wantFollow: true},
+		{name: "legacy disabled", body: adminUpstreamInput{DirectRedirect: &legacyFalse}, wantFollow: true},
+		{name: "new playback mode takes precedence", body: adminUpstreamInput{DirectRedirect: &legacyTrue, PlaybackMode: &playbackProxy}, wantMode: "proxy", wantFollow: true},
+		{name: "explicit inheritance takes precedence", body: adminUpstreamInput{DirectRedirect: &legacyTrue, PlaybackMode: &playbackEmpty}, wantMode: "", wantFollow: true},
+		{name: "followRedirects is independent", body: adminUpstreamInput{DirectRedirect: &legacyTrue, FollowRedirects: &followFalse}, wantMode: "redirect", wantFollow: false},
+		{name: "canonical follow enabled", body: adminUpstreamInput{FollowRedirects: &followTrue}, initialMode: "proxy", wantMode: "proxy", wantFollow: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			for _, isCreate := range []bool{false, true} {
-				draft := UpstreamConfig{FollowRedirects: true}
+				draft := UpstreamConfig{PlaybackMode: tt.initialMode, FollowRedirects: true}
 				applyAdminUpstreamInput(&draft, tt.body, isCreate)
-				if draft.FollowRedirects != tt.want {
-					t.Errorf("FollowRedirects after isCreate=%t = %t, want %t", isCreate, draft.FollowRedirects, tt.want)
+				if draft.PlaybackMode != tt.wantMode {
+					t.Errorf("PlaybackMode after isCreate=%t = %q, want %q", isCreate, draft.PlaybackMode, tt.wantMode)
+				}
+				if draft.FollowRedirects != tt.wantFollow {
+					t.Errorf("FollowRedirects after isCreate=%t = %t, want %t", isCreate, draft.FollowRedirects, tt.wantFollow)
 				}
 			}
 		})

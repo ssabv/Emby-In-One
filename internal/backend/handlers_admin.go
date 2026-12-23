@@ -26,7 +26,7 @@ type adminUpstreamInput struct {
 	ProxyImages               *bool                 `json:"proxyImages"`
 	SpoofClient               *string               `json:"spoofClient"`
 	FollowRedirects           *bool                 `json:"followRedirects"`
-	DirectRedirect            *bool                 `json:"directRedirect"` // Legacy alias for followRedirects.
+	DirectRedirect            *bool                 `json:"directRedirect"` // Legacy alias for playbackMode=redirect.
 	ProxyID                   *string               `json:"proxyId"`
 	PriorityMetadata          *bool                 `json:"priorityMetadata"`
 	PagedScan                 *bool                 `json:"pagedScan"`

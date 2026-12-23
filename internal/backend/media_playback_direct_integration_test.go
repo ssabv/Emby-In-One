@@ -29,6 +29,18 @@ func TestPlaybackInfoNativeDelivery(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var probes, reads atomic.Int32
+			const signedQuery = "sig=issued%2Fvalue"
+			cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/media" || r.URL.RawQuery != signedQuery || r.Header.Get("Range") != "bytes=0-3" {
+					t.Errorf("unexpected client request to direct URL")
+				}
+				reads.Add(1)
+				w.Header().Set("Content-Type", "video/x-matroska")
+				w.Header().Set("Content-Range", "bytes 0-3/4")
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = io.WriteString(w, "test")
+			}))
+			defer cdn.Close()
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case tc.base + "/Items/item/PlaybackInfo":
@@ -57,10 +69,20 @@ func TestPlaybackInfoNativeDelivery(t *testing.T) {
 					if !tc.relay && r.URL.Query().Get("api_key") != "mock-auth" {
 						t.Error("direct player has no upstream auth")
 					}
+					if r.Header.Get("Range") == "bytes=0-0" {
+						probes.Add(1)
+						w.WriteHeader(http.StatusPartialContent)
+						return
+					}
 					fallthrough
 				case "/emby/issued":
 					if r.Header.Get("Range") == "bytes=0-0" {
 						probes.Add(1)
+						if tc.probe {
+							w.Header().Set("Location", cdn.URL+"/media?"+signedQuery)
+							w.WriteHeader(http.StatusFound)
+							return
+						}
 						w.WriteHeader(http.StatusPartialContent)
 						return
 					}
@@ -129,11 +151,12 @@ func TestPlaybackInfoNativeDelivery(t *testing.T) {
 					t.Fatalf("handoff status %d upstream reads %d", rec.Code, reads.Load())
 				}
 				location := rec.Header().Get("Location")
-				if !strings.HasPrefix(location, upstream.URL+"/") || strings.Contains(location, "fixture-local") {
-					t.Fatal("wrong client Location")
-				}
-				if tc.probe && location != upstream.URL+"/emby/issued?sig=fixture%2Fvalue" {
-					t.Fatal("issued signature changed")
+				if tc.probe {
+					if location != cdn.URL+"/media?"+signedQuery {
+						t.Fatal("issued direct URL changed")
+					}
+				} else if !strings.HasPrefix(location, upstream.URL+"/") || strings.Contains(location, "fixture-local") {
+					t.Fatal("wrong direct client Location")
 				}
 				get, err := http.NewRequest("GET", location, nil)
 				if err != nil {

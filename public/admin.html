@@ -406,7 +406,7 @@
               <span id="global-proxy-images-help" class="block text-sm font-medium mb-1">直连和 302 模式下的图片</span>
               <label for="global-proxy-images" class="flex min-h-11 items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 cursor-pointer focus-within:ring-2 focus-within:ring-blue-500">
                 <input id="global-proxy-images" type="checkbox" v-model="settings.proxyImages" aria-describedby="global-proxy-images-help global-playback-mode-help" class="h-4 w-4 shrink-0 accent-blue-600">
-                <span>由 EIO 转发<span class="text-sm text-slate-500">（默认关闭）</span></span>
+                <span>由 EIO 转发<span class="text-sm text-slate-500">（默认开启）</span></span>
               </label>
             </div>
           </div>
@@ -722,6 +722,7 @@
         <p v-if="settingsLoadState === 'loading'" role="status" class="text-sm text-slate-500">正在读取全局设置…</p>
         <p v-else-if="settingsLoadState === 'error'" role="alert" class="text-sm text-amber-800">无法读取全局设置，暂时无法预览继承的项目。<button type="button" @click="refreshSettings(refreshSignal())" class="text-blue-700 underline">重试</button></p>
         <playback-help id="server-playback-mode-help" :mode="serverPlaybackMode" :proxy-images="serverProxyImages"></playback-help>
+        <p v-if="serverPlaybackMode === 'redirect' && serverForm.spoofClient !== 'passthrough'" role="status" class="text-sm text-amber-800">部分直链会校验 User-Agent。固定 UA 与播放器不一致时，直链可能返回 403。建议将「客户端身份」改为「透传真实客户端」。</p>
       </section>
 
       <details class="rounded-xl border border-slate-200">
@@ -1017,7 +1018,7 @@
     <div v-if="mode" class="rounded-lg bg-blue-50 px-3 py-2.5 text-slate-700 space-y-1">
       <p v-if="mode === 'proxy'">EIO 从上游读取视频、音频和字幕，再转发给播放器。播放设备只需连接 EIO。</p>
       <p v-else-if="mode === 'direct'">点播放后，EIO 立即让播放器连接上游。后续跳转由播放器处理，视频不经过 EIO。</p>
-      <p v-else-if="mode === 'redirect'">EIO 先向上游查找直链，再用 302 交给播放器。若上游直接返回视频，就把当前上游地址交给播放器。外部链接后续的跳转由播放器处理。</p>
+      <p v-else-if="mode === 'redirect'">EIO 先向上游查找直链，再用 302 交给播放器。若上游直接返回视频，就由 EIO 中转，避免把带凭据的上游地址交给播放器。外部链接后续的跳转由播放器处理。</p>
       <p v-if="mode === 'proxy'" class="font-medium text-blue-900">中转模式始终由 EIO 转发图片。图片设置只在直连和 302 模式下生效。</p>
       <p v-else-if="proxyImages != null" class="font-medium text-blue-900">{{ proxyImages ? '图片由 EIO 转发。' : '登录后，播放器从上游或 CDN 加载图片。匿名请求仍由 EIO 转发。' }}</p>
       <p v-if="mode !== 'proxy' && proxyImages === false" class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-amber-900"><strong class="block">图片直连风险</strong>图片从上游直接加载时，图片地址中可能包含上游访问令牌，登录用户浏览海报即可拿到，并可能绕过 EIO 直接访问上游。不确定时请选「由 EIO 转发」。</p>

@@ -295,7 +295,8 @@ func TestResolveUpstreamHandoffURLLogsCredentialSafeDiagnostics(t *testing.T) {
 
 func TestResolveUpstreamHandoffURLCreatesAndPropagatesOutboundTrace(t *testing.T) {
 	logger := newPlaybackHandoffTestLogger()
-	client := newPlaybackHandoffTestClient("https://upstream.example/emby", playbackHandoffRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+	var client *UpstreamClient
+	client = newPlaybackHandoffTestClient("https://upstream.example/emby", playbackHandoffRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		return playbackHandoffTestResponse(r, http.StatusNoContent, "", http.NoBody), nil
 	}))
 	client.logger = logger
@@ -415,6 +416,46 @@ func TestResolveUpstreamHandoffURLFollowsSameOriginThenReturnsSignedCDNLocation(
 	}
 	if gotExternal := externalRequests.Load(); gotExternal != 0 {
 		t.Fatalf("EIO contacted the external CDN %d times", gotExternal)
+	}
+}
+
+func TestResolveUpstreamHandoffURLRejectsRotatedTokenAfterMultiHopRedirects(t *testing.T) {
+	const (
+		initialURL = "https://upstream.example/emby/Videos/item/stream.mkv"
+		stepOneURL = "https://upstream.example/emby/redirected/step-one.mkv"
+		stepTwoURL = "https://upstream.example/emby/redirected/step-two.mkv"
+		tokenOne   = "handoff-rotated-token-one"
+		tokenTwo   = "handoff-rotated-token-two"
+	)
+	cdnLocation := "https://cdn.example/media.mkv?api_key=" + playbackHandoffTestToken + "&sig=issued-signature"
+	var sentTokens []string
+	var client *UpstreamClient
+	client = newPlaybackHandoffTestClient("https://upstream.example/emby", playbackHandoffRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		sentTokens = append(sentTokens, r.Header.Get("X-Emby-Token"))
+		switch r.URL.String() {
+		case initialURL:
+			client.setOnline(tokenOne, "handoff-user")
+			return playbackHandoffTestResponse(r, http.StatusFound, stepOneURL, http.NoBody), nil
+		case stepOneURL:
+			client.setOnline(tokenTwo, "handoff-user")
+			return playbackHandoffTestResponse(r, http.StatusFound, stepTwoURL, http.NoBody), nil
+		case stepTwoURL:
+			return playbackHandoffTestResponse(r, http.StatusFound, cdnLocation, http.NoBody), nil
+		default:
+			t.Fatalf("unexpected handoff URL %q", r.URL.String())
+			return nil, io.EOF
+		}
+	}))
+
+	got, err := (&App{}).resolveUpstreamHandoffURL(context.Background(), newPlaybackHandoffTestRequest("proxy.example"), client, initialURL)
+	if err == nil {
+		t.Fatalf("accepted external CDN Location containing the old token: %q", got)
+	}
+	if got != "" || strings.Contains(got, playbackHandoffTestToken) {
+		t.Fatalf("returned external CDN URL = %q, want no URL containing the old token", got)
+	}
+	if len(sentTokens) != 3 || sentTokens[0] != playbackHandoffTestToken || sentTokens[1] != tokenOne || sentTokens[2] != tokenTwo {
+		t.Fatalf("tokens sent across handoff chain = %v, want old, token-one, token-two", sentTokens)
 	}
 }
 
@@ -603,14 +644,79 @@ func TestHandoffUsesConfiguredBackup(t *testing.T) {
 }
 
 func TestRedirectSelfSourceFallsBackToProxy(t *testing.T) {
-	client := newPlaybackHandoffTestClient("https://upstream.example", playbackHandoffRoundTripFunc(func(r *http.Request) (*http.Response, error) {
-		return playbackHandoffTestResponse(r, http.StatusPartialContent, "", http.NoBody), nil
-	}))
-	for _, method := range []string{http.MethodGet, http.MethodHead} {
+	const base = "https://upstream.example"
+	for _, tc := range []struct {
+		method           string
+		follow, fallback bool
+	}{
+		{http.MethodGet, false, true},
+		{http.MethodHead, true, true},
+		{http.MethodHead, false, false}, // First HEAD already has the proxy response.
+	} {
+		body := &playbackHandoffTrackingBody{}
+		calls := 0
+		client := newPlaybackHandoffTestClient(base, playbackHandoffRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if r.Method != tc.method || r.Header.Get("X-Emby-Token") != playbackHandoffTestToken {
+				t.Error("wrong upstream method or authentication")
+			}
+			if r.Method == http.MethodHead && r.Header.Get("Range") != "" {
+				t.Error("unexpected synthetic Range for HEAD")
+			}
+			resp := playbackHandoffTestResponse(r, http.StatusPartialContent, r.URL.String(), body)
+			resp.Header.Set("Content-Length", "4096")
+			resp.Header.Set("Set-Cookie", "private=fixture")
+			resp.Header.Set("Content-Disposition", "inline; filename="+playbackHandoffTestToken)
+			return resp, nil
+		}))
+		client.Config.FollowRedirects = tc.follow
+		r := httptest.NewRequest(tc.method, "/Videos/item/stream", nil)
 		w := httptest.NewRecorder()
-		handled, proxyFallback := (&App{}).writePlaybackHandoffOrProxy(w, httptest.NewRequest(method, "/Videos/item/stream", nil), client, "https://upstream.example/Videos/item/stream.mkv", "redirect", upstreamHandoff)
-		if handled || !proxyFallback || w.Header().Get("Location") != "" {
-			t.Fatalf("%s handled=%v proxyFallback=%v Location=%q", method, handled, proxyFallback, w.Header().Get("Location"))
+		raw := base + "/Videos/item/stream.mkv?api_key=" + playbackHandoffTestToken
+		handled, fallback := (&App{}).writePlaybackHandoffOrProxy(w, r, client, raw, "redirect", upstreamHandoff)
+		if fallback != tc.fallback || handled == fallback {
+			t.Fatalf("%s follow=%v handled=%v fallback=%v", tc.method, tc.follow, handled, fallback)
 		}
+		if w.Header().Get("Location") != "" || w.Header().Get("Set-Cookie") != "" || w.Header().Get("Content-Disposition") != "" || w.Body.Len() != 0 {
+			t.Fatal("self-source handoff exposed private headers or a body")
+		}
+		if !tc.fallback && (calls != 1 || w.Code != http.StatusPartialContent ||
+			w.Header().Get("Content-Length") != "4096" || body.reads.Load() != 0 || !body.closed.Load()) {
+			t.Fatal("expected one HEAD to relay the upstream status and safe headers without reading media")
+		}
+	}
+}
+
+func TestRedirectHEADRejectsUnsafeLocation(t *testing.T) {
+	const base = "https://upstream.example"
+	for name, location := range map[string]string{
+		"missing":        "",
+		"loop":           "/Videos/item/stream",
+		"proxy bounce":   "http://proxy.example/stream",
+		"userinfo":       "https://user@cdn.example/file",
+		"scheme":         "file:///media/movie",
+		"malformed":      "https://cdn.example/file?sig=%zz",
+		"upstream token": "https://cdn.example/file?other=" + playbackHandoffTestToken,
+		"private path":   "https://cdn.example/files/" + playbackHandoffTestToken,
+		"current token":  "https://cdn.example/file?other=fixture-rotated",
+		"proxy token":    "https://cdn.example/file?sig=fixture-local",
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			client := newPlaybackHandoffTestClient(base, nil)
+			client.transport = playbackHandoffRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				// Both the token sent and the one current on response are private.
+				client.setOnline("fixture-rotated", "handoff-user")
+				return playbackHandoffTestResponse(r, http.StatusTemporaryRedirect, location, http.NoBody), nil
+			})
+			r := httptest.NewRequest(http.MethodHead, "http://proxy.example/Videos/item/stream", nil)
+			r = r.WithContext(context.WithValue(r.Context(), requestContextKey{}, &RequestContext{ProxyToken: "fixture-local"}))
+			w := httptest.NewRecorder()
+			handled, fallback := (&App{}).writePlaybackHandoffOrProxy(w, r, client, base+"/Videos/item/stream", "redirect", upstreamHandoff)
+			if handled || fallback || calls != 1 || w.Code != http.StatusBadGateway || w.Header().Get("Location") != "" || w.Body.Len() != 0 {
+				t.Fatalf("expected rejection, got handled=%v fallback=%v requests=%d status=%d", handled, fallback, calls, w.Code)
+			}
+		})
 	}
 }

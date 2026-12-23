@@ -107,6 +107,11 @@ type UpstreamConfig struct {
 	// servers accept a single Limit=5000 item query; a modified deployment refuses
 	// any window above 200 with a bare 400, so those need one marked here.
 	PagedScan bool
+
+	// These fields exist only while parsing legacy YAML and are cleared before
+	// the parsed config is returned.
+	legacyDirectRedirect bool
+	playbackModeSet      bool
 }
 
 type ConfigStore struct {
@@ -499,17 +504,31 @@ func parseConfigYAML(raw string) (*Config, error) {
 			trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "-"))
 			if trimmed != "" {
 				key, value := parseKeyValue(trimmed)
-				assignListField(cfg, listName, currentIndex, key, value)
+				if err := assignListField(cfg, listName, currentIndex, key, value); err != nil {
+					return nil, err
+				}
 			}
 			continue
 		}
 
 		key, value := parseKeyValue(trimmed)
 		if inList && currentIndex >= 0 {
-			assignListField(cfg, listName, currentIndex, key, value)
+			if err := assignListField(cfg, listName, currentIndex, key, value); err != nil {
+				return nil, err
+			}
 			continue
 		}
-		assignSectionField(cfg, section, key, value)
+		if err := assignSectionField(cfg, section, key, value); err != nil {
+			return nil, err
+		}
+	}
+	for i := range cfg.Upstream {
+		upstream := &cfg.Upstream[i]
+		if upstream.legacyDirectRedirect && !upstream.playbackModeSet {
+			upstream.PlaybackMode = "redirect"
+		}
+		upstream.legacyDirectRedirect = false
+		upstream.playbackModeSet = false
 	}
 	return cfg, nil
 }
@@ -571,6 +590,17 @@ func parseBoolValue(value string) bool {
 	return value == "true" || value == "yes" || value == "1"
 }
 
+func parseProxyImagesValue(value string) (bool, error) {
+	switch strings.ToLower(parseStringValue(value)) {
+	case "true", "yes", "1", "on":
+		return true, nil
+	case "false", "no", "0", "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid boolean %q", value)
+	}
+}
+
 // parseStringListValue parses a YAML flow sequence of scalars, e.g.
 // ["https://a", 'https://b']. It exists because the config parser is line
 // based and cannot read a block list nested inside an upstream entry; a flow
@@ -605,7 +635,7 @@ func parseIntValue(value string) int {
 	return n
 }
 
-func assignSectionField(cfg *Config, section, key, value string) {
+func assignSectionField(cfg *Config, section, key, value string) error {
 	switch section {
 	case "server":
 		switch key {
@@ -632,7 +662,11 @@ func assignSectionField(cfg *Config, section, key, value string) {
 		case "mode":
 			cfg.Playback.Mode = parseStringValue(value)
 		case "proxyImages":
-			cfg.Playback.ProxyImages = parseBoolValue(value)
+			proxyImages, err := parseProxyImagesValue(value)
+			if err != nil {
+				return fmt.Errorf("playback.proxyImages: %w", err)
+			}
+			cfg.Playback.ProxyImages = proxyImages
 			cfg.proxyImagesSet = true
 		case "dualCache":
 			cfg.Playback.DualCacheEnabled = parseBoolValue(value)
@@ -661,9 +695,10 @@ func assignSectionField(cfg *Config, section, key, value string) {
 			cfg.Timeouts.StreamIdle = parseIntValue(value)
 		}
 	}
+	return nil
 }
 
-func assignListField(cfg *Config, listName string, index int, key, value string) {
+func assignListField(cfg *Config, listName string, index int, key, value string) error {
 	switch listName {
 	case "proxies":
 		proxy := &cfg.Proxies[index]
@@ -692,12 +727,16 @@ func assignListField(cfg *Config, listName string, index int, key, value string)
 			upstream.APIKey = parseStringValue(value)
 		case "playbackMode":
 			upstream.PlaybackMode = parseStringValue(value)
+			upstream.playbackModeSet = true
 		case "proxyImages":
 			switch strings.TrimSpace(value) {
 			case "", "~", "null", "Null", "NULL":
 				upstream.ProxyImages = nil
 			default:
-				proxyImages := parseBoolValue(value)
+				proxyImages, err := parseProxyImagesValue(value)
+				if err != nil {
+					return fmt.Errorf("upstream[%d].proxyImages: %w", index, err)
+				}
 				upstream.ProxyImages = &proxyImages
 			}
 		case "spoofClient":
@@ -731,10 +770,12 @@ func assignListField(cfg *Config, listName string, index int, key, value string)
 		case "pagedScan":
 			upstream.PagedScan = parseBoolValue(value)
 		case "directRedirect":
-			// Legacy setting is accepted and ignored. Media redirects are now
-			// followed only by this server according to followRedirects.
+			if parseBoolValue(value) {
+				upstream.legacyDirectRedirect = true
+			}
 		}
 	}
+	return nil
 }
 
 func yamlStr(s string) string {

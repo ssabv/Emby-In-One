@@ -509,6 +509,7 @@ func applyAdminUpstreamInput(dst *UpstreamConfig, body adminUpstreamInput, isCre
 		if body.PlaybackMode != nil {
 			dst.PlaybackMode = strings.TrimSpace(*body.PlaybackMode)
 		}
+		applyLegacyDirectRedirectInput(dst, body)
 		applyProxyImagesModeInput(dst, body.ProxyImagesMode)
 		if body.SpoofClient != nil {
 			dst.SpoofClient = strings.TrimSpace(*body.SpoofClient)
@@ -516,8 +517,8 @@ func applyAdminUpstreamInput(dst *UpstreamConfig, body adminUpstreamInput, isCre
 		if body.UAProfileID != nil {
 			dst.UAProfileID = strings.TrimSpace(*body.UAProfileID)
 		}
-		if follow := adminFollowRedirects(body); follow != nil {
-			dst.FollowRedirects = *follow
+		if body.FollowRedirects != nil {
+			dst.FollowRedirects = *body.FollowRedirects
 		}
 		if body.ProxyID != nil {
 			dst.ProxyID = strings.TrimSpace(*body.ProxyID)
@@ -574,6 +575,7 @@ func applyAdminUpstreamInput(dst *UpstreamConfig, body adminUpstreamInput, isCre
 	if body.PlaybackMode != nil {
 		dst.PlaybackMode = strings.TrimSpace(*body.PlaybackMode)
 	}
+	applyLegacyDirectRedirectInput(dst, body)
 	applyProxyImagesModeInput(dst, body.ProxyImagesMode)
 	if body.SpoofClient != nil {
 		dst.SpoofClient = strings.TrimSpace(*body.SpoofClient)
@@ -581,8 +583,8 @@ func applyAdminUpstreamInput(dst *UpstreamConfig, body adminUpstreamInput, isCre
 	if body.UAProfileID != nil {
 		dst.UAProfileID = strings.TrimSpace(*body.UAProfileID)
 	}
-	if follow := adminFollowRedirects(body); follow != nil {
-		dst.FollowRedirects = *follow
+	if body.FollowRedirects != nil {
+		dst.FollowRedirects = *body.FollowRedirects
 	}
 	if body.ProxyID != nil {
 		dst.ProxyID = strings.TrimSpace(*body.ProxyID)
@@ -617,13 +619,16 @@ func applyAdminUpstreamInput(dst *UpstreamConfig, body adminUpstreamInput, isCre
 	applyDeclaredAuthType(dst, body)
 }
 
-// adminFollowRedirects keeps older panels that send directRedirect working
-// while giving the current followRedirects field precedence when both appear.
-func adminFollowRedirects(body adminUpstreamInput) *bool {
-	if body.FollowRedirects != nil {
-		return body.FollowRedirects
+// applyLegacyDirectRedirectInput migrates the old redirect switch without
+// changing followRedirects. A present playbackMode, including an empty value
+// used to request inheritance, always wins over the legacy field.
+func applyLegacyDirectRedirectInput(dst *UpstreamConfig, body adminUpstreamInput) {
+	if body.PlaybackMode != nil || body.DirectRedirect == nil {
+		return
 	}
-	return body.DirectRedirect
+	if *body.DirectRedirect {
+		dst.PlaybackMode = "redirect"
+	}
 }
 
 // applyDeclaredAuthType makes an explicitly declared authType authoritative for

@@ -70,9 +70,12 @@ func (a *App) writePlaybackHandoffOrProxy(w http.ResponseWriter, r *http.Request
 	case !client.isSelfURL(raw):
 		reason = "upstream-changed"
 	case mode == "redirect" && r.Method == http.MethodHead && kind == upstreamHandoff:
-		// HEAD must not fall through to directHandoffURL, which embeds the
-		// upstream credential. Let the caller proxy it instead.
-		return false, true
+		if client.ConfigSnapshot().FollowRedirects {
+			return false, true
+		}
+		// The normal proxy rejects 3xx when following is disabled. Resolve
+		// only the upstream's HEAD hops and leave the CDN to the player.
+		return a.writePlaybackRedirectHEAD(w, r, client, raw), false
 	case mode == "redirect" && r.Method != http.MethodHead:
 		var err error
 		location, err = a.resolveUpstreamHandoffURLForPlayback(r.Context(), r, client, raw)
@@ -103,12 +106,123 @@ func (a *App) writePlaybackHandoffOrProxy(w http.ResponseWriter, r *http.Request
 		a.Logger.Infof("playback_delivery trace=%s server=%s mode=%s method=%s status=%d reason=%s", playbackTraceID(r), client.ID, mode, r.Method, status, reason)
 	}
 	if status != http.StatusFound {
+		if mode == "redirect" && r.Method == http.MethodHead {
+			w.WriteHeader(status)
+			return false, false
+		}
 		writeJSON(w, status, map[string]any{"message": "Upstream playback URL unavailable"})
 		return false, false
 	}
 	w.Header().Set("Location", location)
 	w.WriteHeader(http.StatusFound)
 	return true, false
+}
+
+// Some direct links are bound to the UA used to request them. A native
+// player may send only its UA and a query token, so identity resolution can
+// supply an older UA from a saved device. Adjust only the per-chain copy.
+func (a *App) selectPlaybackHandoffUA(r *http.Request, client *UpstreamClient, headers http.Header) {
+	if r == nil || len(r.Header.Values("User-Agent")) != 1 {
+		return
+	}
+	ua := r.UserAgent()
+	if !validPlaybackIdentityUserAgent(ua) || ua == headers.Get("User-Agent") {
+		return
+	}
+	if req := requestContextFrom(r.Context()); req != nil && (req.Playback != nil || req.PlaybackNegotiation != nil) {
+		return
+	}
+	action := "keep-configured"
+	switch client.ConfigSnapshot().SpoofClient {
+	case "passthrough":
+		headers.Set("User-Agent", ua)
+		action = "use-player"
+	case "custom", "resident":
+		// These identities must remain fixed even when the player differs.
+	default:
+		return
+	}
+	if a.Logger != nil {
+		a.Logger.Infof("playback_handoff_ua trace=%s server=%s mismatch=true action=%s", playbackTraceID(r), client.ID, action)
+	}
+}
+
+// A direct HEAD answer already has all the metadata the proxy needs. Never
+// turn it into a GET probe or expose the authenticated upstream URL.
+func (a *App) writePlaybackRedirectHEAD(w http.ResponseWriter, r *http.Request, client *UpstreamClient, raw string) bool {
+	timeout := time.Duration(client.timeouts.API) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+	req := requestContextFrom(ctx)
+	headers := client.identityHeaders(req, a.Identity)
+	a.selectPlaybackHandoffUA(r, client, headers)
+	mergePublicOutboundHeaders(headers, streamRequestHeaders(r))
+	var hop RequestContext
+	if req != nil {
+		hop = *req
+	}
+	visited := make(map[string]bool)
+	current := raw
+	for len(visited) < maxStreamRedirectHops && !visited[current] {
+		visited[current] = true
+		resp, err := client.fetchResourceRedirectTargetWithProvenance(ctx, http.MethodHead, current, headers, hop.ResourceQueryProvenance)
+		if err != nil {
+			if status, ok := preparationErrorStatus(err); ok {
+				w.WriteHeader(status)
+				return false
+			}
+			break
+		}
+		_ = resp.Body.Close()
+		// Keep the credential actually used on each hop private even if it
+		// rotates before the upstream responds.
+		sent := ""
+		if resp.Request != nil {
+			sent = resp.Request.Header.Get("X-Emby-Token")
+		}
+		if !isRedirectStatus(resp.StatusCode) {
+			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+				client.requestAuthRecovery()
+			}
+			copyStreamResponseHeaders(w, resp)
+			private := append(handoffPrivateTokens(&hop, client.authSnapshot().AccessToken), sent)
+			// Allowlisted header names do not imply that their values are public.
+			for name := range w.Header() {
+				value := w.Header().Get(name)
+				decoded, _ := url.PathUnescape(value)
+				if containsHandoffCredential(value, private) || containsHandoffCredential(decoded, private) {
+					w.Header().Del(name)
+				}
+			}
+			success := resp.StatusCode >= 200 && resp.StatusCode < 300
+			if success && isPlaylistResponse(resp.Header.Get("Content-Type"), r.URL.Path) {
+				for _, name := range []string{"Content-Length", "ETag", "Last-Modified"} {
+					w.Header().Del(name)
+				}
+			}
+			w.WriteHeader(resp.StatusCode)
+			return success
+		}
+		location, ok := upstreamHandoffLocation(resp)
+		if !ok || !validHandoffTarget(r, client, location) {
+			break
+		}
+		hop.ResourceQueryProvenance = hop.ResourceQueryProvenance.deriveRedirect(location, resourceQueryPrivateTokens(req, sent)...)
+		if !client.isSelfURL(location) {
+			if handoffLocationCredentialIssue(location, &hop, client.authSnapshot().AccessToken) != "" {
+				break
+			}
+			w.Header().Set("Location", location)
+			w.WriteHeader(http.StatusFound)
+			return true
+		}
+		current = location
+	}
+	w.WriteHeader(http.StatusBadGateway)
+	return false
 }
 
 // Refresh a known, rotated credential only on an unsigned Emby media route.
@@ -277,7 +391,7 @@ func (a *App) resolveUpstreamHandoffURLForPlayback(ctx context.Context, r *http.
 	return a.resolveUpstreamHandoffURLMode(ctx, r, client, rawURL, true)
 }
 
-func (a *App) resolveUpstreamHandoffURLMode(ctx context.Context, r *http.Request, client *UpstreamClient, rawURL string, forbidSelfSource bool) (string, error) {
+func (a *App) resolveUpstreamHandoffURLMode(ctx context.Context, r *http.Request, client *UpstreamClient, rawURL string, playback bool) (string, error) {
 	ctx = withOutboundTrace(ctx)
 	traceID := playbackHandoffTraceID(ctx, r)
 	serverID := "none"
@@ -306,6 +420,9 @@ func (a *App) resolveUpstreamHandoffURLMode(ctx context.Context, r *http.Request
 	defer cancel()
 	reqCtx := requestContextFrom(ctx)
 	headers := client.identityHeaders(reqCtx, a.Identity)
+	if playback {
+		a.selectPlaybackHandoffUA(r, client, headers)
+	}
 	provenance := requestContextResourceQueryProvenance(reqCtx)
 	current := rawURL
 	visited := map[string]bool{}
@@ -332,6 +449,14 @@ func (a *App) resolveUpstreamHandoffURLMode(ctx context.Context, r *http.Request
 		lastStatus = status
 		_ = resp.Body.Close()
 		if isRedirectStatus(status) {
+			sent := ""
+			if resp.Request != nil {
+				sent = resp.Request.Header.Get("X-Emby-Token")
+			}
+			private := append(resourceQueryPrivateTokens(reqCtx, sent), client.authSnapshot().AccessToken)
+			if provenance != nil {
+				private = append(private, provenance.private...)
+			}
 			if !redirected || !validHandoffTarget(r, client, location) {
 				locationClass := "invalid"
 				if strings.TrimSpace(resp.Header.Get("Location")) == "" {
@@ -342,11 +467,11 @@ func (a *App) resolveUpstreamHandoffURLMode(ctx context.Context, r *http.Request
 			}
 			if client.isSelfURL(location) {
 				a.logPlaybackHandoffHop(traceID, serverID, hop+1, http.MethodGet, requestRange, status, "same-upstream", "follow", "same-upstream-redirect")
-				provenance = provenance.deriveRedirect(location, resourceQueryPrivateTokens(reqCtx, client.authSnapshot().AccessToken)...)
+				provenance = provenance.deriveRedirect(location, private...)
 				current = location
 				continue
 			}
-			if issue := handoffLocationCredentialIssue(location, reqCtx, client.authSnapshot().AccessToken); issue != "" {
+			if issue := handoffLocationCredentialIssueWithPrivate(location, private); issue != "" {
 				a.logPlaybackHandoffHop(traceID, serverID, hop+1, http.MethodGet, requestRange, status, "external", "failure", issue)
 				errorMessage := "upstream handoff Location contains a private credential"
 				if issue == "malformed-query" {
@@ -374,7 +499,7 @@ func (a *App) resolveUpstreamHandoffURLMode(ctx context.Context, r *http.Request
 		if resp.Request != nil && resp.Request.URL != nil && client.isSelfURL(resp.Request.URL.String()) {
 			current = resp.Request.URL.String()
 		}
-		if forbidSelfSource {
+		if playback {
 			a.logPlaybackHandoffHop(traceID, serverID, hop+1, http.MethodGet, requestRange, status, "same-upstream", "failure", "direct-response-proxy-fallback")
 			return finish("", "direct-response-proxy-fallback", hop+1, status, errHandoffProxyFallback)
 		}
@@ -390,6 +515,10 @@ func (a *App) resolveUpstreamHandoffURLMode(ctx context.Context, r *http.Request
 }
 
 func handoffLocationCredentialIssue(rawURL string, reqCtx *RequestContext, upstreamToken string) string {
+	return handoffLocationCredentialIssueWithPrivate(rawURL, handoffPrivateTokens(reqCtx, upstreamToken))
+}
+
+func handoffLocationCredentialIssueWithPrivate(rawURL string, private []string) string {
 	target, err := url.Parse(rawURL)
 	if err != nil {
 		return "malformed-query"
@@ -398,18 +527,37 @@ func handoffLocationCredentialIssue(rawURL string, reqCtx *RequestContext, upstr
 	if err != nil {
 		return "malformed-query"
 	}
-	private := map[string]bool{}
-	for _, token := range resourceQueryPrivateTokens(reqCtx, upstreamToken) {
-		private[token] = true
+	if containsHandoffCredential(target.Path, private) || containsHandoffCredential(target.Host, private) {
+		return "private-token-location"
 	}
-	for _, values := range query {
+	for key, values := range query {
+		if containsHandoffCredential(key, private) {
+			return "private-token-location"
+		}
 		for _, value := range values {
-			if value != "" && (private[value] || requestContextResourceQueryProvenance(reqCtx).knowsPrivate(value)) {
+			if containsHandoffCredential(value, private) {
 				return "private-token-location"
 			}
 		}
 	}
 	return ""
+}
+
+func handoffPrivateTokens(reqCtx *RequestContext, upstreamToken string) []string {
+	tokens := resourceQueryPrivateTokens(reqCtx, upstreamToken)
+	if provenance := requestContextResourceQueryProvenance(reqCtx); provenance != nil {
+		tokens = append(tokens, provenance.private...)
+	}
+	return tokens
+}
+
+func containsHandoffCredential(value string, private []string) bool {
+	for _, token := range private {
+		if token != "" && strings.Contains(value, token) {
+			return true
+		}
+	}
+	return false
 }
 
 func upstreamHandoffLocation(resp *http.Response) (string, bool) {

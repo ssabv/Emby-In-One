@@ -190,14 +190,25 @@ func TestServeStreamResourceRedirectOnlyReturnsUpstreamLocation(t *testing.T) {
 }
 
 func TestServeStreamResourceRedirectOnlyHEADDoesNotProbeWithGET(t *testing.T) {
+	cdn := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("server contacted the client-only CDN")
+	}))
+	defer cdn.Close()
+	signed := cdn.URL + "/media?sig=a%2Fb+z&part=2&part=1"
 	var upstreamRequests atomic.Int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamRequests.Add(1)
+		if r.Method != http.MethodHead || r.Header.Get("Range") != "bytes=10-14" {
+			t.Errorf("upstream got %s Range=%q, want HEAD bytes=10-14", r.Method, r.Header.Get("Range"))
+		}
+		w.Header().Set("Location", signed)
+		w.WriteHeader(http.StatusFound)
 	}))
 	defer upstream.Close()
 	client := &UpstreamClient{
 		ID: "server-1", Online: true, UserID: "upstream-user",
 		BaseURL: upstream.URL + "/emby", StreamBaseURL: upstream.URL + "/emby", AccessToken: "upstream-test-token",
+		Config: UpstreamConfig{FollowRedirects: false}, transport: upstream.Client().Transport,
 	}
 	store := newStreamResourceStore()
 	handles, ok := store.registerAll([]streamResourceEntry{{
@@ -213,6 +224,7 @@ func TestServeStreamResourceRedirectOnlyHEADDoesNotProbeWithGET(t *testing.T) {
 		StreamResources: store,
 	}
 	req := httptest.NewRequest(http.MethodHead, "/Videos/virtual-item/eio-resource/"+handles[0]+".mkv", nil)
+	req.Header.Set("Range", "bytes=10-14")
 	reqCtx := &RequestContext{ProxyUser: &tokenInfo{Role: "admin"}}
 	req = req.WithContext(context.WithValue(req.Context(), requestContextKey{}, reqCtx))
 	response := httptest.NewRecorder()
@@ -220,11 +232,71 @@ func TestServeStreamResourceRedirectOnlyHEADDoesNotProbeWithGET(t *testing.T) {
 	if response.Code != http.StatusFound {
 		t.Fatalf("status = %d, want 302; body=%s", response.Code, response.Body.String())
 	}
-	if !strings.HasPrefix(response.Header().Get("Location"), upstream.URL+"/emby/Videos/original/stream.mkv?") {
-		t.Fatalf("HEAD Location = %q, want original upstream URL", response.Header().Get("Location"))
+	if response.Header().Get("Location") != signed || response.Header().Get("Cache-Control") != "no-store" || response.Body.Len() != 0 {
+		t.Fatal("expected a bodyless, non-cacheable redirect to the exact signed URL")
 	}
-	if got := upstreamRequests.Load(); got != 0 {
-		t.Fatalf("upstream requests = %d, want no GET probe for client HEAD", got)
+	if got := upstreamRequests.Load(); got != 1 {
+		t.Fatalf("upstream requests = %d, want one HEAD", got)
+	}
+}
+
+func TestNativePlaybackHEADWithFollowingDisabled(t *testing.T) {
+	const base = "https://upstream.example"
+	const signed = "https://cdn.example/stream?sig=x%2fy&part=1"
+	store, err := NewIDStore(t.TempDir(), nil, "handoff-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	id := store.GetOrCreateVirtualID("original", "handoff-test")
+	for _, tc := range []struct {
+		mode          string
+		status, calls int
+		location      string
+	}{
+		{"redirect", http.StatusFound, 2, signed},
+		{"proxy", http.StatusBadGateway, 1, ""},
+		{"direct", http.StatusFound, 0, base + "/Videos/original/stream.mkv?api_key=" + playbackHandoffTestToken},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			calls := 0
+			client := newPlaybackHandoffTestClient(base, playbackHandoffRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.Method != http.MethodHead || r.URL.Host != "upstream.example" ||
+					r.Header.Get("X-Emby-Token") != playbackHandoffTestToken || strings.Contains(r.URL.RawQuery, "fixture-local") {
+					t.Fatal("expected a HEAD using only upstream authentication on the configured origin")
+				}
+				switch r.URL.Path {
+				case "/Videos/original/stream.mkv":
+					return playbackHandoffTestResponse(r, http.StatusTemporaryRedirect, "next", http.NoBody), nil
+				case "/Videos/original/next":
+					return playbackHandoffTestResponse(r, http.StatusFound, signed, http.NoBody), nil
+				default:
+					t.Fatal("unexpected upstream path")
+					return nil, nil
+				}
+			}))
+			client.Config = UpstreamConfig{ID: client.ID, PlaybackMode: tc.mode, FollowRedirects: false}
+			client.Online = true
+			client.httpClient = &http.Client{Transport: client.transport}
+			app := &App{
+				IDStore:     store,
+				ConfigStore: &ConfigStore{config: &Config{Playback: PlaybackConfig{Mode: "redirect"}, Upstream: []UpstreamConfig{client.Config}}},
+				Upstream:    &UpstreamPool{clients: []*UpstreamClient{client}},
+			}
+			r := httptest.NewRequest(http.MethodHead, "/Videos/"+id+"/stream.mkv?api_key=fixture-local", nil)
+			r.SetPathValue("itemId", id)
+			r.SetPathValue("rest", "stream.mkv")
+			req := &RequestContext{ProxyUser: &tokenInfo{UserID: "viewer"}, ProxyToken: "fixture-local"}
+			w := httptest.NewRecorder()
+			app.handleVideoProxy(w, r.WithContext(context.WithValue(r.Context(), requestContextKey{}, req)))
+			if w.Code != tc.status || calls != tc.calls {
+				t.Fatalf("status=%d requests=%d, want %d and %d", w.Code, calls, tc.status, tc.calls)
+			}
+			if w.Header().Get("Location") != tc.location {
+				t.Error("unexpected HEAD Location for playback mode")
+			}
+		})
 	}
 }
 

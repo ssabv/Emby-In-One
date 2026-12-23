@@ -44,6 +44,23 @@ func TestPlaybackProxyImagesConfigYAMLRoundTrip(t *testing.T) {
 	}
 }
 
+func TestProxyImagesYAMLRejectsInvalidBooleans(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{name: "global", raw: strings.Join([]string{"playback:", "  proxyImages: maybe"}, string(rune(10)))},
+		{name: "upstream", raw: strings.Join([]string{"upstream:", "  - id: one", "    proxyImages: maybe"}, string(rune(10)))},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseConfigYAML(tc.raw); err == nil {
+				t.Fatal("invalid proxyImages boolean was accepted")
+			}
+		})
+	}
+}
+
 func TestUpstreamProxyImagesYAMLRoundTrip(t *testing.T) {
 	proxy := true
 	direct := false
@@ -198,6 +215,62 @@ func TestNormalizeUpstreamKeepsPlaybackModeInheritance(t *testing.T) {
 	}
 	if got := app.streamPlaybackMode(client); got != "redirect" {
 		t.Fatalf("inherited playback mode after global change = %q, want redirect", got)
+	}
+}
+
+func TestLegacyNormalizedPlaybackModeUsesOldSaveShape(t *testing.T) {
+	// The old normalizer filled an omitted upstream mode from the global mode,
+	// while the old renderer omitted that equal value. An old saved file therefore
+	// has no playbackMode key for an inherited upstream; keep that shape dynamic.
+	raw := strings.Join([]string{
+		"playback:",
+		"  mode: redirect",
+		"upstream:",
+		"  - id: inherited",
+		"    url: http://example.test",
+	}, string(rune(10)))
+	cfg, err := parseConfigYAML(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := &cfg.Upstream[0]
+	normalizeUpstream(upstream, 0, cfg)
+	if upstream.PlaybackMode != "" {
+		t.Fatalf("old normalized inherited PlaybackMode = %q, want empty", upstream.PlaybackMode)
+	}
+
+	app := &App{ConfigStore: &ConfigStore{config: cfg}}
+	client := &UpstreamClient{Config: *upstream}
+	if got := app.streamPlaybackMode(client); got != "redirect" {
+		t.Fatalf("inherited old saved playback mode = %q, want redirect", got)
+	}
+	if err := app.ConfigStore.Mutate(func(current *Config) error {
+		current.Playback.Mode = "direct"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := app.streamPlaybackMode(client); got != "direct" {
+		t.Fatalf("inherited old saved playback mode after global change = %q, want direct", got)
+	}
+
+	// A serialized mode that differed from the old global setting was emitted by
+	// the old renderer and may be an intentional upstream override; never erase it.
+	explicitRaw := strings.Join([]string{
+		"playback:",
+		"  mode: redirect",
+		"upstream:",
+		"  - id: explicit",
+		"    url: http://example.test",
+		"    playbackMode: direct",
+	}, string(rune(10)))
+	explicit, err := parseConfigYAML(explicitRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	normalizeUpstream(&explicit.Upstream[0], 0, explicit)
+	if explicit.Upstream[0].PlaybackMode != "direct" {
+		t.Fatalf("serialized explicit PlaybackMode = %q, want direct", explicit.Upstream[0].PlaybackMode)
 	}
 }
 
