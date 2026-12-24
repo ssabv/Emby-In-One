@@ -14,7 +14,7 @@ function emptyStats() {
 }
 function emptySettings() {
   return {
-    serverName: '', resourceProfile: 'standard', playbackMode: 'proxy', proxyImages: false, dualCache: false,
+    serverName: '', resourceProfile: 'standard', logLevel: 'info', playbackMode: 'proxy', proxyImages: false, dualCache: false,
     adminUsername: '', adminPassword: '', currentPassword: '',
     timeouts: { api: 30000, global: 15000, login: 10000, healthCheck: 10000, healthInterval: 60000, searchGracePeriod: 3000, metadataGracePeriod: 3000, latestGracePeriod: 0 }
   };
@@ -449,7 +449,7 @@ createApp({
       this.$nextTick(()=>lucide.createIcons());
     },
     async rebuildIDMappings() {
-      if (this.mappingRebuildPending || !confirm('重置 ID 映射数据库？此操作会清空持久化 ID 映射并创建备份，观看进度及其他本地数据会保留，客户端旧缓存 ID 可能失效需刷新。是否继续？')) return;
+      if (this.mappingRebuildPending || !confirm('重建 ID 映射数据库？此操作会创建备份并重发客户端 ID；收藏、观看进度、偏好与本地列表会按物理条目保留，客户端旧缓存 ID 需刷新。是否继续？')) return;
       const epoch = this.sessionEpoch;
       const token = localStorage.getItem('eio_admin_token');
       this.mappingRebuildPending = true;
@@ -460,7 +460,9 @@ createApp({
         if (this.staleSession(epoch) || localStorage.getItem('eio_admin_token') !== token) return;
         if (!result || result.success !== true || !result.idMappings) throw new Error('服务器返回了无效结果');
         this.stats = { ...this.stats, idMappings: result.idMappings };
-        this.mappingRebuildSuccess = `持久化 ID 映射已清空，观看进度保持不变。备份：${result.backupFile}`;
+        this.mappingRebuildSuccess = result.vacuumed === false
+          ? `ID 映射已重建，压缩未完成但数据已保存。备份：${result.backupFile}`
+          : `ID 映射已重建，本地状态保持不变。备份：${result.backupFile}`;
       } catch (e) {
         if (this.staleSession(epoch) || localStorage.getItem('eio_admin_token') !== token) return;
         this.mappingRebuildError = e.message || '重建 ID 映射失败';
@@ -514,6 +516,7 @@ createApp({
         this.settings = {
           ...this.settings, ...s, adminPassword: '', currentPassword: '', timeouts: s.timeouts || this.settings.timeouts,
           playbackMode: s.playbackMode || 'proxy', proxyImages: s.proxyImages === true, dualCache: s.dualCache === true,
+          logLevel: s.logLevel || 'info',
         };
         this.adminUsernameOriginal = s.adminUsername || '';
         this.settingsLoadedOnce = true;
@@ -532,6 +535,7 @@ createApp({
       const payload = {
         serverName: this.settings.serverName,
         resourceProfile: this.settings.resourceProfile,
+        logLevel: this.settings.logLevel,
         playbackMode: this.settings.playbackMode,
         proxyImages: this.settings.proxyImages === true,
         dualCache: this.settings.dualCache === true,

@@ -67,11 +67,11 @@ func TestRebuildDatabaseClearsMappingsAndPreservesWatchProgress(t *testing.T) {
 	if err := closeSQLite(backupDB); err != nil {
 		t.Fatalf("close backup database: %v", err)
 	}
-	if got := countRowsForTest(t, ids.DB(), "id_mappings"); got != 0 {
-		t.Fatalf("live primary mapping count=%d want 0", got)
+	if got := countRowsForTest(t, ids.DB(), "id_mappings"); got != 1 {
+		t.Fatalf("live primary mapping count=%d want 1", got)
 	}
-	if got := countRowsForTest(t, ids.DB(), "id_additional_instances"); got != 0 {
-		t.Fatalf("live additional mapping count=%d want 0", got)
+	if got := countRowsForTest(t, ids.DB(), "id_additional_instances"); got != 1 {
+		t.Fatalf("live additional mapping count=%d want 1", got)
 	}
 	if got := countRowsForTest(t, ids.DB(), "id_resource_parents"); got != 0 {
 		t.Fatalf("live resource parent count=%d want 0", got)
@@ -79,14 +79,18 @@ func TestRebuildDatabaseClearsMappingsAndPreservesWatchProgress(t *testing.T) {
 	if got := countRowsForTest(t, ids.DB(), "image_sources"); got != 0 {
 		t.Fatalf("live image source count=%d want 0", got)
 	}
+	newVirtualID := ids.existingVirtualID("episode-a", "server-a")
+	if newVirtualID == "" || newVirtualID == virtualID {
+		t.Fatalf("rebuild did not remint primary mapping: old=%q new=%q", virtualID, newVirtualID)
+	}
 	if resolved := ids.ResolveVirtualID(virtualID); resolved != nil {
-		t.Fatalf("mapping indexes survived rebuild: %#v", resolved)
+		t.Fatalf("old mapping survived rebuild: %#v", resolved)
 	}
-	if got := ids.existingVirtualID("episode-a", "server-a"); got != "" {
-		t.Fatalf("live primary reverse mapping=%q want empty", got)
+	if got := ids.existingVirtualID("episode-a", "server-a"); got != newVirtualID {
+		t.Fatalf("live primary reverse mapping=%q want %q", got, newVirtualID)
 	}
-	if got := ids.existingVirtualID("episode-b", "server-b"); got != "" {
-		t.Fatalf("live additional reverse mapping=%q want empty", got)
+	if got := ids.existingVirtualID("episode-b", "server-b"); got != newVirtualID {
+		t.Fatalf("live additional reverse mapping=%q want %q", got, newVirtualID)
 	}
 	if matches, known := ids.resourceParentMatches("episode-series", "server-b", "episode-b", "series-b"); matches || known {
 		t.Fatalf("resource parent mapping survived rebuild: match=%v known=%v", matches, known)
@@ -107,10 +111,14 @@ func TestRebuildDatabaseClearsMappingsAndPreservesWatchProgress(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read watch progress after rebuild: %v", err)
 	}
-	if progress == nil || progress.OriginalItemID != "episode-a" || progress.PositionTicks != 12345 {
+	if progress != nil {
+		t.Fatalf("old watch progress was not rekeyed: %#v", progress)
+	}
+	progress, err = watch.GetProgress("user-a", newVirtualID)
+	if err != nil || progress == nil || progress.OriginalItemID != "episode-a" || progress.PositionTicks != 12345 {
 		t.Fatalf("watch progress was not preserved: %#v", progress)
 	}
-	if err := watch.UpdatePosition("user-a", virtualID, 54321, 0); err != nil {
+	if err := watch.UpdatePosition("user-a", newVirtualID, 54321, 0); err != nil {
 		t.Fatalf("shared watch store connection stopped working: %v", err)
 	}
 	if err := ids.Close(); err != nil {
@@ -125,13 +133,14 @@ func TestRebuildDatabaseClearsMappingsAndPreservesWatchProgress(t *testing.T) {
 		t.Fatal(err)
 	}
 	if resolved := ids.ResolveVirtualID(virtualID); resolved != nil {
-		t.Fatalf("cleared mapping unexpectedly reloaded: %#v", resolved)
+		t.Fatalf("old mapping unexpectedly reloaded: %#v", resolved)
 	}
-	if got := ids.existingVirtualID("episode-a", "server-a"); got != "" {
-		t.Fatalf("primary reverse mapping=%q want empty", got)
+	newVirtualID = ids.existingVirtualID("episode-a", "server-a")
+	if newVirtualID == "" || newVirtualID == virtualID {
+		t.Fatalf("reopened mapping=%q want a new mapping", newVirtualID)
 	}
-	if got := ids.existingVirtualID("episode-b", "server-b"); got != "" {
-		t.Fatalf("additional reverse mapping=%q want empty", got)
+	if got := ids.existingVirtualID("episode-b", "server-b"); got != newVirtualID {
+		t.Fatalf("additional reverse mapping=%q want %q", got, newVirtualID)
 	}
 	if matches, known := ids.resourceParentMatches("episode-series", "server-b", "episode-b", "series-b"); matches || known {
 		t.Fatalf("resource parent row unexpectedly reloaded: match=%v known=%v", matches, known)
@@ -139,7 +148,7 @@ func TestRebuildDatabaseClearsMappingsAndPreservesWatchProgress(t *testing.T) {
 	if source, ok := ids.ResolveImageSource(virtualID, "Primary", "tag-a"); ok {
 		t.Fatalf("image source unexpectedly reloaded: source=%#v", source)
 	}
-	progress, err = watch.GetProgress("user-a", virtualID)
+	progress, err = watch.GetProgress("user-a", newVirtualID)
 	if err != nil || progress == nil || progress.PositionTicks != 54321 {
 		t.Fatalf("watch progress row was not persisted by rebuild: progress=%#v error=%v", progress, err)
 	}
@@ -187,7 +196,7 @@ func TestAdminIDMappingsRebuildResponse(t *testing.T) {
 	if !payload.Success || payload.BackupFile == "" || payload.ClearedMappings != 1 || payload.ClearedAdditional != 1 {
 		t.Fatalf("unexpected rebuild response: %#v", payload)
 	}
-	if payload.IDMappings.MappingCount != 0 {
+	if payload.IDMappings.MappingCount != 1 {
 		t.Fatalf("in-memory mapping stats changed: %#v", payload.IDMappings)
 	}
 }
