@@ -29,6 +29,8 @@ func (s *IDStore) RemoveByServerID(serverID string) error {
 }
 
 func (s *IDStore) removeServer(serverID string, inventory *episodeInventoryStore) error {
+	finishRebuildOperation := s.beginRebuildOperation()
+	defer finishRebuildOperation()
 	if serverID == "" {
 		return nil
 	}

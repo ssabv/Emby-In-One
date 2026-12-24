@@ -214,6 +214,7 @@ func newIDStoreWithProfile(dataDir string, logger *Logger, p resourceProfile, up
 		return nil, err
 	}
 	store.db = db
+	db.rebuildOwner = store
 	store.persistent = true
 	// The database holds user password hashes and per-user watch history. SQLite
 	// may create files with the process umask, and rollback-journal mode (used
@@ -381,7 +382,7 @@ func (s *IDStore) beginWriteBatch() *idWriteBatch {
 	if s.rebuildCond == nil {
 		s.rebuildCond = sync.NewCond(&s.rebuildMu)
 	}
-	for s.rebuilding {
+	for s.rebuilding && s.rebuildActive == 0 {
 		s.rebuildCond.Wait()
 	}
 	s.rebuildActive++
@@ -390,12 +391,33 @@ func (s *IDStore) beginWriteBatch() *idWriteBatch {
 	return &idWriteBatch{store: s, epoch: epoch}
 }
 
+// beginRebuildOperation holds the rebuild barrier across a state-store operation.
+// Callers that also need the IDStore lock must acquire this lease first.
+func (s *IDStore) beginRebuildOperation() func() {
+	if s == nil {
+		return func() {}
+	}
+	s.rebuildMu.Lock()
+	if s.rebuildCond == nil {
+		s.rebuildCond = sync.NewCond(&s.rebuildMu)
+	}
+	for s.rebuilding && s.rebuildActive == 0 {
+		s.rebuildCond.Wait()
+	}
+	s.rebuildActive++
+	s.rebuildMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(s.finishWriteBatch)
+	}
+}
+
 func (s *IDStore) waitForRebuild() {
 	s.rebuildMu.Lock()
 	if s.rebuildCond == nil {
 		s.rebuildCond = sync.NewCond(&s.rebuildMu)
 	}
-	for s.rebuilding {
+	for s.rebuilding && s.rebuildActive == 0 {
 		s.rebuildCond.Wait()
 	}
 	s.rebuildMu.Unlock()

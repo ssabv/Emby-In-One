@@ -321,6 +321,15 @@ func execOwnerRekey(db *sqliteDB, table, user string, plans []ownerPlan, isWatch
 	if len(plans) == 0 {
 		return nil
 	}
+	// Resolve equal-revision conflicts deterministically: an existing destination
+	// row wins ties, and when several rows move to an empty destination the
+	// lexicographically first source virtual ID is inserted first and wins.
+	sort.SliceStable(plans, func(i, j int) bool {
+		if plans[i].oldID != plans[j].oldID {
+			return plans[i].oldID < plans[j].oldID
+		}
+		return plans[i].newID < plans[j].newID
+	})
 	existingRows, err := queryOwnerExistingIDs(db, table, user)
 	if err != nil {
 		return err
@@ -383,7 +392,11 @@ func execOwnerRekey(db *sqliteDB, table, user string, plans []ownerPlan, isWatch
 				SELECT proxy_user_id, ?, hide_from_resume, hide_revision FROM user_item_preferences
 				WHERE proxy_user_id = ? AND virtual_item_id = ?
 				ON CONFLICT(proxy_user_id, virtual_item_id) DO UPDATE SET
-					hide_from_resume = MAX(user_item_preferences.hide_from_resume, excluded.hide_from_resume),
+					hide_from_resume = CASE
+						WHEN excluded.hide_revision > user_item_preferences.hide_revision THEN excluded.hide_from_resume
+						WHEN excluded.hide_revision < user_item_preferences.hide_revision THEN user_item_preferences.hide_from_resume
+						WHEN excluded.hide_revision = 0 THEN MAX(user_item_preferences.hide_from_resume, excluded.hide_from_resume)
+						ELSE user_item_preferences.hide_from_resume END,
 					hide_revision = MAX(user_item_preferences.hide_revision, excluded.hide_revision)`,
 				m.newID, user, m.temp)
 			if err != nil {
@@ -404,11 +417,25 @@ func execOwnerRekey(db *sqliteDB, table, user string, plans []ownerPlan, isWatch
 				ON CONFLICT(proxy_user_id, virtual_item_id) DO UPDATE SET
 					position_ticks = MAX(user_watch_progress.position_ticks, excluded.position_ticks),
 					runtime_ticks = MAX(user_watch_progress.runtime_ticks, excluded.runtime_ticks),
-					played = MAX(user_watch_progress.played, excluded.played),
+					played = CASE
+						WHEN excluded.played_revision > user_watch_progress.played_revision THEN excluded.played
+						WHEN excluded.played_revision < user_watch_progress.played_revision THEN user_watch_progress.played
+						WHEN excluded.played_revision = 0 THEN MAX(user_watch_progress.played, excluded.played)
+						ELSE user_watch_progress.played END,
 					is_favorite = MAX(user_watch_progress.is_favorite, excluded.is_favorite),
 					last_played = MAX(user_watch_progress.last_played, excluded.last_played),
 					played_revision = MAX(user_watch_progress.played_revision, excluded.played_revision),
-					series_virtual_id = excluded.series_virtual_id`,
+					server_id = CASE WHEN excluded.played_revision > user_watch_progress.played_revision THEN excluded.server_id ELSE user_watch_progress.server_id END,
+					original_item_id = CASE WHEN excluded.played_revision > user_watch_progress.played_revision THEN excluded.original_item_id ELSE user_watch_progress.original_item_id END,
+					item_type = CASE WHEN excluded.played_revision > user_watch_progress.played_revision THEN excluded.item_type ELSE user_watch_progress.item_type END,
+					series_virtual_id = CASE WHEN excluded.played_revision > user_watch_progress.played_revision THEN excluded.series_virtual_id ELSE user_watch_progress.series_virtual_id END,
+					series_original_id = CASE WHEN excluded.played_revision > user_watch_progress.played_revision THEN excluded.series_original_id ELSE user_watch_progress.series_original_id END,
+					series_name = CASE WHEN excluded.played_revision > user_watch_progress.played_revision THEN excluded.series_name ELSE user_watch_progress.series_name END,
+					parent_index_number = CASE WHEN excluded.played_revision > user_watch_progress.played_revision THEN excluded.parent_index_number ELSE user_watch_progress.parent_index_number END,
+					index_number = CASE WHEN excluded.played_revision > user_watch_progress.played_revision THEN excluded.index_number ELSE user_watch_progress.index_number END,
+					name = CASE WHEN excluded.played_revision > user_watch_progress.played_revision THEN excluded.name ELSE user_watch_progress.name END,
+					production_year = CASE WHEN excluded.played_revision > user_watch_progress.played_revision THEN excluded.production_year ELSE user_watch_progress.production_year END,
+					provider_tmdb = CASE WHEN excluded.played_revision > user_watch_progress.played_revision THEN excluded.provider_tmdb ELSE user_watch_progress.provider_tmdb END`,
 				m.newID, series, user, m.temp)
 			if err != nil {
 				return err
