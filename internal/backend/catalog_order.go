@@ -438,7 +438,7 @@ func catalogSortFieldRequests(name string) []string {
 	case "parentindexnumber":
 		return []string{"ParentIndexNumber"}
 	case "airedepisodeorder":
-		return []string{"ParentIndexNumber", "IndexNumber", "AirsBeforeSeasonNumber", "AirsBeforeEpisodeNumber", "AirsAfterSeasonNumber", "AirsAfterEpisodeNumber", "PremiereDate"}
+		return []string{"ParentIndexNumber", "IndexNumber", "SpecialEpisodeNumbers", "PremiereDate"}
 	case "name":
 		return []string{"Name"}
 	case "sortname":
@@ -520,14 +520,16 @@ func writeCatalogSortError(w http.ResponseWriter, err error) {
 }
 
 func catalogFavorite(item map[string]any) float64 {
+	// Match Emby's IsFavoriteOrLikeComparer: 0 for favorite/liked, 1 otherwise,
+	// so SortOrder=Ascending puts favorite/liked items first like upstream.
 	userData, _ := item["UserData"].(map[string]any)
 	if fav, _ := userData["IsFavorite"].(bool); fav {
-		return 1
+		return 0
 	}
 	if liked, _ := userData["Likes"].(bool); liked {
-		return 1
+		return 0
 	}
-	return 0
+	return 1
 }
 
 func catalogPlayCount(item map[string]any) float64 {

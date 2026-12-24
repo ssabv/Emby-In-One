@@ -368,6 +368,7 @@ func (a *App) buildEpisodeInventoryEntries(serverID, seriesOriginalID string, ro
 	}
 	defer unlock()
 	batch := a.IDStore.beginWriteBatch()
+	defer func() { _ = batch.commit() }()
 	entries := make([]episodeInventoryEntry, 0, len(rows))
 	for _, item := range rows {
 		originalID, _ := item["Id"].(string)

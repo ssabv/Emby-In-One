@@ -31,7 +31,8 @@ func TestCatalogSortFavoriteOrLikedIncludesLikes(t *testing.T) {
 		{"Id": "unmarked", "UserData": map[string]any{}},
 		{"Id": "liked", "UserData": map[string]any{"Likes": true}},
 	}
-	if err := sortCatalogItems(items, url.Values{"SortBy": {"IsFavoriteOrLiked"}, "SortOrder": {"Descending"}}); err != nil {
+	// Emby IsFavoriteOrLikeComparer: Ascending puts favorite/liked items first.
+	if err := sortCatalogItems(items, url.Values{"SortBy": {"IsFavoriteOrLiked"}, "SortOrder": {"Ascending"}}); err != nil {
 		t.Fatal(err)
 	}
 	if got := items[0]["Id"]; got != "liked" {
@@ -75,7 +76,7 @@ func TestAddCatalogSortFieldsRequestsSortData(t *testing.T) {
 	}
 	addCatalogSortFields(query, query)
 	got := splitQueryList(query.Get("Fields"))
-	want := []string{"Name", "Budget", "Revenue", "Album", "AlbumArtist", "Artists", "ParentIndexNumber", "IndexNumber", "AirsBeforeSeasonNumber", "AirsBeforeEpisodeNumber", "AirsAfterSeasonNumber", "AirsAfterEpisodeNumber", "PremiereDate"}
+	want := []string{"Name", "Budget", "Revenue", "Album", "AlbumArtist", "Artists", "ParentIndexNumber", "IndexNumber", "SpecialEpisodeNumbers", "PremiereDate"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("Fields = %v, want %v", got, want)
 	}

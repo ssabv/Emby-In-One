@@ -124,7 +124,7 @@ func (s *IDStore) rebuildMappings(mappings []idRebuildStateMapping, primaryRows 
 		if countErr != nil {
 			return countErr
 		}
-		if _, err := rekeyPersistentIDStateInTransaction(db, mappings); err != nil {
+		if _, err := rekeyPersistentIDStateInTransactionWithOptions(db, mappings, true); err != nil {
 			return err
 		}
 		clearedMappings, countErr = countRowsLocked(db, "id_mappings")
@@ -164,10 +164,21 @@ func (s *IDStore) rebuildMappings(mappings []idRebuildStateMapping, primaryRows 
 		return nil, &idStoreRebuildError{operation: "clear ID mappings", cause: err}
 	}
 
+	// Rebuild in-memory indexes directly from the rows committed above. This
+	// avoids a partial in-memory state if a post-commit SELECT were to fail.
 	s.resetRebuildIndexesLocked()
-	if err := s.db.withReadLock(func() error { return s.load() }); err != nil {
-		return nil, &idStoreRebuildError{operation: "reload rebuilt ID mappings", cause: err}
+	for _, row := range primaryRows {
+		entry := s.newEntryLocked(row.originalID, row.serverID, row.kind, row.lastSeen)
+		entry.markPersisted(row.lastSeen)
+		s.virtualToOriginal[row.virtualID] = entry
 	}
+	for _, row := range additionalRows {
+		if entry, ok := s.virtualToOriginal[row.virtualID]; ok {
+			i, _ := s.ensureAdditionalLocked(entry, AdditionalInstance{OriginalID: row.originalID, ServerID: row.serverID})
+			entry.markAdditionalDurable(i)
+		}
+	}
+	s.rebuildIndexesLocked()
 	s.rebuildEpoch.Add(1)
 	return &idStoreRebuildResult{
 		BackupFile:        filepath.Base(backupPath),
@@ -200,18 +211,32 @@ func (s *IDStore) rebuildMappingPlanLocked() ([]idRebuildStateMapping, []idRebui
 			}
 		}
 		serverID := s.serverIDLocked(entry.server)
-		mappings = append(mappings, idRebuildStateMapping{OldVirtualID: oldID, ServerID: serverID, OriginalID: entry.OriginalID, NewVirtualID: newID})
 		lastSeen := int64(0)
 		if entry.times != nil {
 			lastSeen = entry.times.lastSeen.Load()
 		}
+		mappings = append(mappings, idRebuildStateMapping{OldVirtualID: oldID, ServerID: serverID, OriginalID: entry.OriginalID, NewVirtualID: newID, Primary: true})
 		primary = append(primary, idRebuildPersistRow{virtualID: newID, originalID: entry.OriginalID, serverID: serverID, kind: entry.kind.storedKind(), lastSeen: lastSeen})
 		for _, other := range entry.others {
 			otherServer := s.serverIDLocked(other.server)
-			mappings = append(mappings, idRebuildStateMapping{OldVirtualID: oldID, ServerID: otherServer, OriginalID: other.OriginalID, NewVirtualID: newID})
 			additional = append(additional, idRebuildAdditionalRow{virtualID: newID, originalID: other.OriginalID, serverID: otherServer})
 		}
 	}
+	// Add non-primary physical rows only as fallback targets (not virtual mappings).
+	for _, row := range additional {
+		mappings = append(mappings, idRebuildStateMapping{OldVirtualID: "phys:" + row.virtualID + ":" + row.serverID + ":" + row.originalID, ServerID: row.serverID, OriginalID: row.originalID, NewVirtualID: row.virtualID, PhysicalOnly: true})
+	}
+	// Deduplicate additional rows by (newID, serverID, originalID) to honor the table UNIQUE constraint.
+	seenRows := make(map[idRebuildAdditionalRow]bool)
+	uniq := additional[:0]
+	for _, row := range additional {
+		if seenRows[row] {
+			continue
+		}
+		seenRows[row] = true
+		uniq = append(uniq, row)
+	}
+	additional = uniq
 	return mappings, primary, additional
 }
 

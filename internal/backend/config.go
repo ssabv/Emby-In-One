@@ -184,9 +184,6 @@ func loadConfigStore(path string) (*ConfigStore, error) {
 	if err := validateLogLevel(cfg.Logging.Level); err != nil {
 		return nil, fmt.Errorf("config: %w", err)
 	}
-	if !cfg.loggingLevelSet {
-		dirty = true
-	}
 	if !cfg.proxyImagesSet {
 		cfg.Playback.ProxyImages = true
 	}
