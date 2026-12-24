@@ -1301,7 +1301,7 @@
     </div>
     <template v-if="mode === 'direct' || mode === 'redirect'">
       <p class="text-slate-600">设备需能访问上游或 CDN。通过内容分级检查后，播放器按所选模式播放。严格模式下的网页播放仍由 EIO 中转。</p>
-      <p class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-amber-900"><strong class="block">上游账号风险</strong>播放器能看到播放地址，其中可能包含可复用的上游访问令牌。拿到令牌的人可能绕过 EIO 直接访问上游。建议使用权限受限的上游账号。</p>
+      <p v-if="mode === 'direct'" class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-amber-900"><strong class="block">上游账号风险</strong>播放器能看到播放地址，其中可能包含可复用的上游访问令牌。拿到令牌的人可能绕过 EIO 直接访问上游。建议使用权限受限的上游账号。</p>
     </template>
   </div>
 </template>

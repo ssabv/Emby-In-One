@@ -720,3 +720,74 @@ func TestRedirectHEADRejectsUnsafeLocation(t *testing.T) {
 		})
 	}
 }
+
+func TestRedirectProbeRejectionFallsBackToProxy(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusMethodNotAllowed, http.StatusNotImplemented, http.StatusRequestEntityTooLarge} {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Range") != "" {
+				w.WriteHeader(status)
+				return
+			}
+			w.Header().Set("Content-Type", "video/mp4")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer upstream.Close()
+		client := newPlaybackHandoffTestClient(upstream.URL, nil)
+		client.Config = UpstreamConfig{PlaybackMode: "redirect", FollowRedirects: true}
+		w := httptest.NewRecorder()
+		r := newPlaybackHandoffTestRequest("proxy.example")
+		handled, fallback := (&App{}).writePlaybackHandoffOrProxy(w, r, client, upstream.URL+"/Videos/item/stream.mkv", "redirect", upstreamHandoff)
+		if handled || !fallback {
+			t.Fatalf("status %d: handled=%v fallback=%v, want proxy fallback", status, handled, fallback)
+		}
+	}
+}
+
+// Provenance matching accepts canonicalized scheme case without altering delivered URL bytes.
+func TestExternalHandoffMatchesUppercaseSchemeProvenance(t *testing.T) {
+	raw := "HTTPS://cdn.example/video.mkv?sig=abc%2Fdef"
+	prov := newResourceQueryProvenance(resourceQueryProvenancePlaybackInfo, raw, "secret-token")
+	if prov == nil || !prov.matches(parseClientResourceTarget(raw)) {
+		t.Fatal("provenance failed to match canonicalized URL")
+	}
+}
+
+// Verify redirect probe 400/405 fallback goes through EIO relay (forwardStream).
+func TestProxyStreamRedirectProbe400RelaysBytes(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") == "bytes=0-0" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "video/mp4")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok-media"))
+	}))
+	defer origin.Close()
+
+	store, err := NewIDStore(t.TempDir(), nil, "srv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	id := store.GetOrCreateVirtualID("item1", "srv")
+	cfg := UpstreamConfig{ID: "srv", PlaybackMode: "redirect", FollowRedirects: true}
+	client := &UpstreamClient{
+		ID: "srv", BaseURL: origin.URL, StreamBaseURL: origin.URL, Online: true,
+		AccessToken: "up-token", UserID: "up-user", Config: cfg,
+		transport: origin.Client().Transport, httpClient: origin.Client(),
+	}
+	app := &App{
+		IDStore: store, ConfigStore: &ConfigStore{config: &Config{Playback: PlaybackConfig{Mode: "redirect"}, Upstream: []UpstreamConfig{cfg}}},
+		Upstream: &UpstreamPool{clients: []*UpstreamClient{client}}, StreamResources: newStreamResourceStore(),
+	}
+	r := httptest.NewRequest("GET", "/Videos/"+id+"/stream.mkv", nil)
+	r.SetPathValue("itemId", id)
+	r.SetPathValue("rest", "stream.mkv")
+	r = r.WithContext(context.WithValue(r.Context(), requestContextKey{}, &RequestContext{ProxyUser: &tokenInfo{UserID: "u1", Role: "admin"}}))
+	w := httptest.NewRecorder()
+	app.proxyStream(w, r, videoStreamRoute)
+	if w.Code != http.StatusOK || w.Body.String() != "ok-media" {
+		t.Fatalf("expected relayed media on probe 400, got status=%d body=%q location=%q", w.Code, w.Body.String(), w.Header().Get("Location"))
+	}
+}
