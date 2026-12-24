@@ -391,6 +391,7 @@ func (a *App) enrichWatchItems(r *http.Request, reqCtx *RequestContext, items []
 	var result []map[string]any
 	// One commit for the whole resume page instead of one per rewritten item.
 	batch := a.IDStore.beginWriteBatch()
+	defer func() { _ = batch.commit() }()
 	for _, wp := range items {
 		metadata, ok := fetched[watchMetadataKey{wp.ServerID, wp.OriginalItemID}]
 		if !ok {

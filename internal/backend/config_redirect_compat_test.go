@@ -107,6 +107,7 @@ func TestAdminDirectRedirectMigratesToPlaybackMode(t *testing.T) {
 	}{
 		{name: "legacy enabled", body: adminUpstreamInput{DirectRedirect: &legacyTrue}, wantMode: "redirect", wantFollow: true},
 		{name: "legacy disabled", body: adminUpstreamInput{DirectRedirect: &legacyFalse}, wantFollow: true},
+		{name: "legacy disabled clears redirect mode", initialMode: "redirect", body: adminUpstreamInput{DirectRedirect: &legacyFalse}, wantMode: "", wantFollow: true},
 		{name: "new playback mode takes precedence", body: adminUpstreamInput{DirectRedirect: &legacyTrue, PlaybackMode: &playbackProxy}, wantMode: "proxy", wantFollow: true},
 		{name: "explicit inheritance takes precedence", body: adminUpstreamInput{DirectRedirect: &legacyTrue, PlaybackMode: &playbackEmpty}, wantMode: "", wantFollow: true},
 		{name: "followRedirects is independent", body: adminUpstreamInput{DirectRedirect: &legacyTrue, FollowRedirects: &followFalse}, wantMode: "redirect", wantFollow: false},

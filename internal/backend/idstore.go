@@ -486,6 +486,10 @@ func (b *idWriteBatch) commit() error {
 		return nil
 	}
 	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil
+	}
 	pending := b.pending
 	relations := b.relations
 	b.pending = nil
@@ -732,6 +736,9 @@ func (s *IDStore) getOrCreateVirtualID(originalID, serverID, kind string, batch 
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.batchEpochCurrent(batch) {
+		return originalID
+	}
 	if existing, ok := s.originalToVirtual[key]; ok {
 		// A resource reference promotes a session mapping: the same upstream string
 		// is now an item ID a client may present after any restart, so the row must

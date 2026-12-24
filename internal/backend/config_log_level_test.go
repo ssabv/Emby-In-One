@@ -39,23 +39,32 @@ func TestConfigLoggingLevelMigrationAndValidation(t *testing.T) {
 		t.Fatalf("round-trip logging level = %q (explicit %t), want info (true)", reloaded.Logging.Level, reloaded.loggingLevelSet)
 	}
 
-	path := filepath.Join(t.TempDir(), "config.yaml")
-	if err := os.WriteFile(path, []byte("server:\n  name: test\nadmin:\n  username: admin\n  password: secret\n"), 0o600); err != nil {
+	dir := t.TempDir()
+	// Legacy config with IDs already present and a read-only directory must still
+	// start: missing logging.level defaults in memory to info without Save().
+	legacyYAML := "server:\n  id: server-id\n  name: test\nadmin:\n  username: admin\n  password: secret\n"
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte(legacyYAML), 0o600); err != nil {
 		t.Fatalf("write legacy config: %v", err)
 	}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(dir, 0o755) }()
 	store, err := loadConfigStore(path)
 	if err != nil {
-		t.Fatalf("load legacy config: %v", err)
+		t.Fatalf("load read-only legacy config: %v", err)
 	}
 	if got := store.Snapshot().Logging.Level; got != "info" {
-		t.Fatalf("migrated default log level = %q, want info", got)
+		t.Fatalf("default log level = %q, want info", got)
 	}
+	_ = os.Chmod(dir, 0o755)
 	migratedBytes, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("read migrated config: %v", err)
+		t.Fatalf("read legacy config: %v", err)
 	}
-	if !strings.Contains(string(migratedBytes), "logging:\n  level: 'info'") {
-		t.Fatalf("legacy config was not migrated on disk: %s", migratedBytes)
+	if string(migratedBytes) != legacyYAML {
+		t.Fatalf("legacy config was rewritten on disk without an ID change: %s", migratedBytes)
 	}
 	invalidPath := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(invalidPath, []byte("server:\n  name: test\nadmin:\n  username: admin\n  password: secret\nlogging:\n  level: trace\n"), 0o600); err != nil {

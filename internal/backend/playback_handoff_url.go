@@ -40,6 +40,10 @@ func validHandoffTarget(r *http.Request, client *UpstreamClient, rawURL string) 
 // entry point in all three modes and redirect only after access is checked.
 var errHandoffProxyFallback = errors.New("redirect handoff would expose upstream credential; proxy instead")
 
+// errHandoffProbeRejected signals a ranged-probe refusal (400/405/413/501) where
+// redirect mode should relay through EIO instead of failing playback with 502.
+var errHandoffProbeRejected = errors.New("upstream rejected handoff probe; proxy instead")
+
 func (a *App) writePlaybackHandoff(w http.ResponseWriter, r *http.Request, client *UpstreamClient, raw, mode string, kind streamHandoff) bool {
 	handled, _ := a.writePlaybackHandoffOrProxy(w, r, client, raw, mode, kind)
 	return handled
@@ -79,7 +83,7 @@ func (a *App) writePlaybackHandoffOrProxy(w http.ResponseWriter, r *http.Request
 	case mode == "redirect" && r.Method != http.MethodHead:
 		var err error
 		location, err = a.resolveUpstreamHandoffURLForPlayback(r.Context(), r, client, raw)
-		if errors.Is(err, errHandoffProxyFallback) {
+		if errors.Is(err, errHandoffProxyFallback) || errors.Is(err, errHandoffProbeRejected) {
 			return false, true
 		}
 		reason = "resolved"
@@ -488,6 +492,11 @@ func (a *App) resolveUpstreamHandoffURLMode(ctx context.Context, r *http.Request
 			a.logPlaybackHandoffHop(traceID, serverID, hop+1, http.MethodGet, requestRange, status, "none", "failure", "upstream-status")
 			if status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
 				return finish("", "upstream-status", hop+1, status, &handoffRetryError{status, resp.Header.Get("Retry-After")})
+			}
+			if status == http.StatusBadRequest || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented || status == http.StatusRequestEntityTooLarge {
+				// Some upstreams / reverse proxies reject a ranged probe (400/405/501/413)
+				// even though a normal GET works. Let redirect playback fall back to EIO relay.
+				return finish("", "probe-rejected-proxy-fallback", hop+1, status, errHandoffProbeRejected)
 			}
 			if status == http.StatusUnauthorized || status == http.StatusForbidden {
 				client.requestAuthRecovery()

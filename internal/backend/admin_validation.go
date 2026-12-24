@@ -628,6 +628,10 @@ func applyLegacyDirectRedirectInput(dst *UpstreamConfig, body adminUpstreamInput
 	}
 	if *body.DirectRedirect {
 		dst.PlaybackMode = "redirect"
+	} else if dst.PlaybackMode == "redirect" {
+		// Turning off the legacy switch must be able to leave redirect mode
+		// (revert to inheritance) when no explicit playbackMode was supplied.
+		dst.PlaybackMode = ""
 	}
 }
 
