@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -60,16 +61,17 @@ type adminIdentityBinding struct {
 }
 
 type adminSettingsInput struct {
-	ResourceProfile *string                    `json:"resourceProfile"`
-	ServerName      *string                    `json:"serverName"`
-	PlaybackMode    *string                    `json:"playbackMode"`
-	ProxyImages     *bool                      `json:"proxyImages"`
-	DualCache       *bool                      `json:"dualCache"`
-	LogLevel        *string                    `json:"logLevel"`
-	AdminUsername   *string                    `json:"adminUsername"`
-	AdminPassword   *string                    `json:"adminPassword"`
-	CurrentPassword *string                    `json:"currentPassword"`
-	Timeouts        map[string]json.RawMessage `json:"timeouts"`
+	ResourceProfile       *string                    `json:"resourceProfile"`
+	ResourceHintDismissed *bool                      `json:"resourceHintDismissed"`
+	ServerName            *string                    `json:"serverName"`
+	PlaybackMode          *string                    `json:"playbackMode"`
+	ProxyImages           *bool                      `json:"proxyImages"`
+	DualCache             *bool                      `json:"dualCache"`
+	LogLevel              *string                    `json:"logLevel"`
+	AdminUsername         *string                    `json:"adminUsername"`
+	AdminPassword         *string                    `json:"adminPassword"`
+	CurrentPassword       *string                    `json:"currentPassword"`
+	Timeouts              map[string]json.RawMessage `json:"timeouts"`
 	// Port is the read-only listening port the settings view reports. The port is
 	// bound at startup and cannot be changed from this page, so a cached panel that
 	// echoes the whole GET response back is accepted and the value is ignored
@@ -96,12 +98,17 @@ func (a *App) handleAdminStatus(w http.ResponseWriter, r *http.Request) {
 		aggregationByID[upstream.ID] = !upstream.AggregationDisabled
 	}
 	upstream := make([]map[string]any, 0, len(clients))
+	retryByIndex := a.Upstream.loginRetryStatuses()
 	online := 0
 	for _, client := range clients {
 		if client.Online {
 			online++
 		}
+		retry := retryByIndex[client.ServerIndex]
 		upstream = append(upstream, map[string]any{
+			"loginRetryFailures": retry.Failures,
+			"loginRetryFailure":  valueOrNil(retry.Failure),
+			"loginRetryNextAt":   retry.nextTime(),
 			"id":                 client.ID,
 			"index":              client.ServerIndex,
 			"name":               client.Name,
@@ -149,11 +156,6 @@ func (a *App) handleAdminUpstreamList(w http.ResponseWriter, r *http.Request) {
 			authType = "apiKey"
 		}
 		retry := retryByIndex[index]
-		loginRetryFailure := valueOrNil(retry.Failure)
-		var loginRetryNextAt any
-		if retry.Failures > 0 && !retry.NextAt.IsZero() {
-			loginRetryNextAt = retry.NextAt.UTC().Format(time.RFC3339)
-		}
 		streamingURLs := append([]string(nil), upstream.StreamingURLs...)
 		uaProfileName := ""
 		uaProfileRevision := uint64(0)
@@ -183,8 +185,9 @@ func (a *App) handleAdminUpstreamList(w http.ResponseWriter, r *http.Request) {
 			"username":             upstream.Username,
 			"authType":             authType,
 			"online":               onlineByIndex[index],
-			"loginRetryFailure":    loginRetryFailure,
-			"loginRetryNextAt":     loginRetryNextAt,
+			"loginRetryFailure":    valueOrNil(retry.Failure),
+			"loginRetryFailures":   retry.Failures,
+			"loginRetryNextAt":     retry.nextTime(),
 			"aggregationEnabled":   !upstream.AggregationDisabled,
 			"playbackMode":         upstream.PlaybackMode,
 			"proxyImagesMode":      upstreamProxyImagesMode(upstream.ProxyImages),
@@ -548,6 +551,16 @@ func (a *App) handleAdminProxiesCreate(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleAdminProxiesDelete(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	cfg := a.ConfigStore.Snapshot()
+	if names := upstreamsUsingProxy(cfg.Upstream, id); len(names) > 0 {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "以下上游正在使用该代理，请先为其更换代理或改为不使用：" + strings.Join(names, "、"), "conflict": true})
+		return
+	}
+	if a.Backup != nil {
+		if s := a.Backup.store.settings(); s.S3.Enabled && s.S3.ProxyID == id || s.WebDAV.Enabled && s.WebDAV.ProxyID == id {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "备份的保存位置正在使用该代理，请先在「备份与恢复」中更换代理或改为不使用", "conflict": true})
+			return
+		}
+	}
 	next := make([]ProxyConfig, 0, len(cfg.Proxies))
 	for _, proxy := range cfg.Proxies {
 		if proxy.ID != id {
@@ -615,6 +628,8 @@ func (a *App) handleAdminProxyTest(w http.ResponseWriter, r *http.Request) {
 	// real business request, it must be wired into that layer instead of relying
 	// on this comment.
 	request, _ := http.NewRequestWithContext(probeCtx, http.MethodGet, body.TargetURL, nil)
+	// The target is often a real upstream, which must not see the Go default.
+	suppressDefaultUserAgent(request.Header)
 	resp, err := client.Do(request)
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
@@ -648,6 +663,7 @@ func (a *App) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
 			"login":               cfg.Timeouts.Login,
 			"healthCheck":         cfg.Timeouts.HealthCheck,
 			"healthInterval":      cfg.Timeouts.HealthInterval,
+			"retryJitterPercent":  cfg.Timeouts.RetryJitterPercent,
 			"searchGracePeriod":   cfg.Timeouts.SearchGracePeriod,
 			"metadataGracePeriod": cfg.Timeouts.MetadataGracePeriod,
 			"latestGracePeriod":   cfg.Timeouts.LatestGracePeriod,
@@ -669,7 +685,15 @@ func (a *App) handleAdminSettingsUpdate(w http.ResponseWriter, r *http.Request) 
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "resourceProfile must be standard or low"})
 			return
 		}
+		if *body.ResourceProfile != cfg.Server.ResourceProfile {
+			// Switching either way is an explicit choice: going back to standard
+			// later must not bring the recommendation back.
+			nextCfg.Server.ResourceHintDismissed = true
+		}
 		nextCfg.Server.ResourceProfile = *body.ResourceProfile
+	}
+	if body.ResourceHintDismissed != nil {
+		nextCfg.Server.ResourceHintDismissed = *body.ResourceHintDismissed
 	}
 	if body.ServerName != nil {
 		name := strings.TrimSpace(*body.ServerName)
@@ -749,6 +773,15 @@ func (a *App) handleAdminSettingsUpdate(w http.ResponseWriter, r *http.Request) 
 	for _, key := range append(append([]string{}, positiveTimeoutKeys...), nonNegativeTimeoutKeys...) {
 		raw, present := body.Timeouts[key]
 		if !present {
+			continue
+		}
+		if key == "retryJitterPercent" {
+			var percent *int
+			if json.Unmarshal(raw, &percent) != nil || percent == nil || *percent < 0 || *percent > 50 {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "timeouts.retryJitterPercent 必须是 0 到 50 的整数百分比"})
+				return
+			}
+			candidateTimeouts.RetryJitterPercent = *percent
 			continue
 		}
 		parsed, ok := parseTimeoutInteger(raw)
@@ -1137,16 +1170,31 @@ func (a *App) commitConfig(nextCfg Config) error {
 	return a.commitConfigFull(nextCfg, true)
 }
 
-// commitConfigSettingsOnly applies a change to the global settings. The pool is
-// rebuilt but not re-authenticated: the credentials carry over unchanged, and a
-// re-login would only interrupt upstreams that are working.
+// Retry timing is shared by the pool and episode inventory, and the resource
+// profile only matters at the next start. A save that changes nothing else takes
+// effect without rebuilding the running upstream clients.
 func (a *App) commitConfigSettingsOnly(nextCfg Config) error {
+	prev := a.ConfigStore.Snapshot()
+	if !reflect.DeepEqual(prev, nextCfg) {
+		prev.Timeouts.RetryJitterPercent = nextCfg.Timeouts.RetryJitterPercent
+		prev.Server.ResourceProfile = nextCfg.Server.ResourceProfile
+		prev.Server.ResourceHintDismissed = nextCfg.Server.ResourceHintDismissed
+		if reflect.DeepEqual(prev, nextCfg) {
+			if err := a.ConfigStore.SaveAndReplace(nextCfg); err != nil {
+				return err
+			}
+			if a.Upstream != nil {
+				a.Upstream.loginRetryRegistryStore().timing.percent.Store(int32(nextCfg.Timeouts.RetryJitterPercent))
+			}
+			return nil
+		}
+	}
 	return a.commitConfigFull(nextCfg, false)
 }
 
 // commitConfigFull writes the new config and rebuilds the upstream pool.
 //
-// Every save rebuilds the pool, because several settings (the API and login
+// Full saves rebuild the pool because several settings (the API and login
 // timeouts, the health-check interval) are read while a client is built: without
 // the rebuild a save would report success and leave the running clients on the
 // old values. reLogin additionally re-authenticates, which an upstream's own

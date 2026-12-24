@@ -12,8 +12,8 @@
  *   anything else no direct launch (copy the ticket link instead)
  *
  * Only the absolute, already-validated ticket address is passed in. Query-style
- * schemes (`?url=`) encode it exactly once; path-style schemes (`mpv://`,
- * `potplayer://`) take the verified absolute URL as-is, keeping its own `%`
+ * schemes (`?url=`) and mpv's own `mpv://` protocol encode it exactly once;
+ * `potplayer:` takes the verified absolute URL as-is, keeping its own `%`
  * escapes. An unknown scheme id or an unsupported platform yields `null`, so
  * the controller can keep refusing anything outside this table.
  *
@@ -73,13 +73,19 @@
         id: 'potplayer',
         label: 'PotPlayer',
         platforms: Object.freeze([PLATFORM.WINDOWS]),
-        build: function (url) { return 'potplayer://' + url; }
+        // No `//` after the scheme: browsers parse `potplayer://https://host` as
+        // host "https" with an empty port and drop the colon (`https//host`),
+        // so PotPlayer would receive a broken address.
+        build: function (url) { return 'potplayer:' + url; }
       }),
       mpv: Object.freeze({
         id: 'mpv',
         label: 'MPV',
         platforms: Object.freeze([PLATFORM.MACOS, PLATFORM.WINDOWS, PLATFORM.LINUX]),
-        build: function (url) { return 'mpv://' + url; }
+        // mpv's own protocol: it strips `mpv://` and unescapes the rest once
+        // (demux_mpv.c, 0.41+). An unencoded URL would lose its colon in the
+        // browser, see PotPlayer above.
+        build: function (url) { return 'mpv://' + encode(url); }
       })
     });
 

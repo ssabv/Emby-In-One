@@ -6,16 +6,17 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/signal"
 	"sync"
-	"syscall"
 	"time"
 )
 
 // App is the main application struct holding all shared dependencies.
 type App struct {
 	profile         resourceProfile
+	metrics         appMetrics
+	restart         restartControl
 	catalogSlots    chan struct{}
+	stalledSlot     chan struct{} // set with catalogSlots; see upstream_stall.go
 	Version         string
 	ConfigStore     *ConfigStore
 	Logger          *Logger
@@ -46,6 +47,9 @@ type App struct {
 	// handle or its schema is unavailable; list routes then answer 503 instead of
 	// pretending a write was saved, and no local container ID resolves.
 	LocalMediaLists *localMediaListsStore
+	// Backup creates and stores backups and prepares a restore. It is nil when
+	// its settings file is unreadable; the backup routes then answer 503.
+	Backup *backupService
 	// activityTracker owns the bounded in-memory session accumulation, and the
 	// scope/policy/health helpers are safe on their zero value.
 	activityTracker  *upstreamActivityTracker
@@ -97,6 +101,9 @@ type App struct {
 	// (C-5). The zero value is ready to use: no goroutine, bounded memory, and
 	// an expired round is simply gone.
 	catalogBrowse catalogBrowseStore
+	// latestLibrary holds the last raw answer per single-library Latest query,
+	// used only while the upstream is slow or unavailable.
+	latestLibrary latestLibraryStore
 	// taxonomyWorksRounds 记录每个已冻结 /Persons/{name}/Credits 轮次对应的实体
 	// 映射（虚拟 ID 与当时证明可见的副本）。续页直接复用该映射，避免每页重复执行
 	// 名称解析和作品级可见性扫描；轮次存储仍独立校验 owner/查询/policy/content
@@ -130,7 +137,9 @@ type App struct {
 	// teardown and records its error, later calls return that same result instead
 	// of re-running the shutdown against already-closed stores.
 	closeOnce sync.Once
-	closeErr  error
+	// listener is already open after a restore; otherwise Run opens its own.
+	listener net.Listener
+	closeErr error
 	// evictCtx/evictCancel own the periodic stream-state/limiter eviction loop.
 	// They are created with the App (not inside Run) so Close can stop the loop
 	// with the same ownership discipline regardless of whether Run ever started,
@@ -158,6 +167,7 @@ func NewApp() (*App, error) {
 	}
 	idStore, err := newIDStoreWithProfile(cfg.DataDir, logger, profile, upstreamIDs...)
 	if err != nil {
+		_ = logger.Close()
 		return nil, err
 	}
 	identity := NewClientIdentityServiceFromDetectedConfig(logger)
@@ -168,6 +178,9 @@ func NewApp() (*App, error) {
 	identity.SetUALibrary(uaLibrary)
 	auth, err := NewAuthManager(configStore, identity, logger)
 	if err != nil {
+		// StartApp may undo a restore and try again in this process.
+		_ = idStore.Close()
+		_ = logger.Close()
 		return nil, err
 	}
 	upstream := NewUpstreamPool(cfg, logger)
@@ -215,6 +228,7 @@ func NewApp() (*App, error) {
 		} else {
 			episodeInventory = inventory
 			inventory.stageBytes = profile.stageBytes
+			inventory.timing = &upstream.loginRetryRegistryStore().timing
 		}
 		// The theme store shares the IDStore-owned SQLite handle and never
 		// opens or closes it. A failure degrades /web to the builtin theme;
@@ -253,6 +267,8 @@ func NewApp() (*App, error) {
 	evictCtx, evictCancel := context.WithCancel(context.Background())
 
 	app := &App{
+		metrics:              appMetrics{startedAt: time.Now()},
+		restart:              restartControl{ch: make(chan struct{}, 1)},
 		ConfigStore:          configStore,
 		Logger:               logger,
 		IDStore:              idStore,
@@ -287,6 +303,9 @@ func NewApp() (*App, error) {
 		evictCancel:   evictCancel,
 	}
 	app.initResourceLimits(profile)
+	if app.Backup, err = newBackupService(app, cfg.DataDir); err != nil {
+		logger.Warnf("Backup unavailable: %v", err)
+	}
 	// An explicit played/unplayed decision is one user action on one media item,
 	// so the watch store must write it to every verified alias of that item.
 	if watchStore != nil {
@@ -337,6 +356,11 @@ func (a *App) Close() error {
 // closeAll performs the ordered teardown once; Close makes it idempotent.
 func (a *App) closeAll() error {
 	var closeErr error
+	if a.listener != nil {
+		_ = a.listener.Close() // already closed when Run has served on it
+	}
+	// A running backup reads the database: end it first.
+	a.Backup.close()
 	// Cancel targeted login jobs first and wait for them: they hold client
 	// references and must not outlive the pool's health checks.
 	if a.uaJobsCancel != nil {
@@ -418,6 +442,7 @@ func serveHTTPWithShutdown(
 	drainTimeout time.Duration,
 	onShutdownRequest func(),
 	logger *Logger,
+	listener net.Listener, // nil: opened here from server.Addr
 ) error {
 	shutdownDone := make(chan struct{})
 	go func() {
@@ -442,7 +467,12 @@ func serveHTTPWithShutdown(
 			_ = server.Close()
 		}
 	}()
-	err := server.ListenAndServe()
+	var err error
+	if listener != nil {
+		err = server.Serve(listener)
+	} else {
+		err = server.ListenAndServe()
+	}
 	if errors.Is(err, http.ErrServerClosed) {
 		// The Shutdown goroutine signalled the close: Run returns only after
 		// the drain (or the forced close) is finished.
@@ -456,6 +486,10 @@ func serveHTTPWithShutdown(
 	return err
 }
 
+func (a *App) listenAddr() string {
+	return ":" + intToString(a.ConfigStore.Snapshot().Server.Port)
+}
+
 func (a *App) Run() error {
 	cfg := a.ConfigStore.Snapshot()
 	// The base request context: a drain expiry cancels it, ending in-flight
@@ -463,7 +497,7 @@ func (a *App) Run() error {
 	handlerCtx, handlerCancel := context.WithCancel(context.Background())
 	defer handlerCancel()
 	server := &http.Server{
-		Addr:              ":" + intToString(cfg.Server.Port),
+		Addr:              a.listenAddr(),
 		Handler:           a.Handler(),
 		BaseContext:       func(net.Listener) context.Context { return handlerCtx },
 		ReadHeaderTimeout: 10 * time.Second,
@@ -516,17 +550,19 @@ func (a *App) Run() error {
 		}
 	}()
 
-	// Graceful shutdown on SIGINT/SIGTERM
-	shutdownCh := make(chan os.Signal, 1)
-	signal.Notify(shutdownCh, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(shutdownCh)
+	a.Backup.runSchedule()
+
+	// Graceful shutdown on SIGINT/SIGTERM or a restart from the admin panel.
+	shutdownCh, finish := a.watchShutdown()
 
 	a.Logger.Infof("Go Emby-in-One listening on port %d", cfg.Server.Port)
 	lifecycle := make(chan struct{})
-	return serveHTTPWithShutdown(server, shutdownCh, lifecycle, handlerCancel, shutdownDrainTimeout, func() {
+	err := serveHTTPWithShutdown(server, shutdownCh, lifecycle, handlerCancel, shutdownDrainTimeout, func() {
 		if a.evictCancel != nil {
 			a.evictCancel()
 		}
 		a.Upstream.stopHealthChecks()
-	}, a.Logger)
+	}, a.Logger, a.listener)
+	finish(err == nil)
+	return err
 }

@@ -154,7 +154,7 @@ func TestStreamProbeTreatsDisabledRedirectAsAlive(t *testing.T) {
 
 	client := &UpstreamClient{Config: UpstreamConfig{FollowRedirects: false}}
 	probeClient := &http.Client{CheckRedirect: client.redirectPolicyFor(false, authModeNormal)}
-	if !probeOneStreamBase(context.Background(), probeClient, server.URL+streamLivenessProbePath) {
+	if !probeOneStreamBase(context.Background(), probeClient, server.URL+streamLivenessProbePath, nil) {
 		t.Fatal("probeOneStreamBase() = false for an HTTP 302 response")
 	}
 }

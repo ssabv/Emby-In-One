@@ -22,15 +22,6 @@ import (
 // timeouts are normally much shorter.
 const upstreamHeaderTimeout = 5 * time.Minute
 
-// fallbackDirectTransport is sharedTransport without environment-proxy
-// discovery. "Falling back to direct" after an invalid per-upstream proxy URL
-// must not silently route through HTTP(S)_PROXY inherited by the process.
-var fallbackDirectTransport = func() *http.Transport {
-	transport := sharedTransport.Clone()
-	transport.Proxy = nil
-	return transport
-}()
-
 var sharedTransport = &http.Transport{
 	Proxy:                 http.ProxyFromEnvironment,
 	ForceAttemptHTTP2:     true,
@@ -104,6 +95,9 @@ type UpstreamClient struct {
 	// liveness marking; guarded by mu. A base marked dead is skipped by
 	// streamBaseCandidates until streamFailureCooldown passes.
 	streamFailures map[string]time.Time
+	// stalls counts consecutive list timeouts per endpoint (upstream_stall.go);
+	// guarded by mu. A rebuilt client starts clean.
+	stalls map[string]upstreamStall
 }
 
 type UpstreamPool struct {
@@ -174,6 +168,7 @@ func (p *UpstreamPool) Reload(cfg Config) {
 
 	clients := make([]*UpstreamClient, 0, len(cfg.Upstream))
 	retryStore := p.loginRetryRegistryStore()
+	retryStore.timing.percent.Store(int32(cfg.Timeouts.RetryJitterPercent))
 	for i, upstream := range cfg.Upstream {
 		newClient := newUpstreamClient(cfg, upstream, i, p.logger)
 		newClient.onAuthError = p.handleUpstreamAuthError
@@ -227,7 +222,7 @@ func (p *UpstreamPool) Reload(cfg Config) {
 		stillInUse[client.transport] = true
 	}
 	for _, old := range oldClients {
-		if old == nil || old.transport == nil || old.transport == sharedTransport || old.transport == lowSharedTransport || old.transport == fallbackDirectTransport || stillInUse[old.transport] {
+		if old == nil || old.transport == nil || old.transport == sharedTransport || old.transport == lowSharedTransport || stillInUse[old.transport] {
 			continue
 		}
 		if closer, ok := old.transport.(interface{ CloseIdleConnections() }); ok {
@@ -311,22 +306,28 @@ func redactProxyURLForLog(raw string) string {
 }
 
 // buildProxyTransport creates an http.Transport that routes requests through the given proxy URL.
-// Returns (transport, true) on success, or (fallbackDirectTransport, false) on failure.
+// Returns (transport, true) on success, or (blockedProxyTransport, false) on failure.
 func buildProxyTransport(proxyURL string, logger *Logger, serverName string) (http.RoundTripper, bool) {
 	parsed, err := url.Parse(proxyURL)
 	if err != nil {
 		if logger != nil {
 			// Both the URL and the parse error can carry the credentials (the
 			// error embeds the raw URL); only redacted forms are logged.
-			logger.Errorf("[%s] Invalid proxy URL %q: %s; falling back to a direct connection through fallbackDirectTransport (Proxy=nil, environment proxy variables are not used)", serverName, redactProxyURLForLog(proxyURL), redactURLInError(err))
+			logger.Errorf("[%s] Invalid proxy URL %q: %s; refusing to connect without the proxy", serverName, redactProxyURLForLog(proxyURL), redactURLInError(err))
 		}
-		return fallbackDirectTransport, false
+		return blockedProxyTransport{}, false
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		if logger != nil {
-			logger.Errorf("[%s] Proxy URL must be http or https, got %q; falling back to a direct connection through fallbackDirectTransport (Proxy=nil, environment proxy variables are not used)", serverName, parsed.Scheme)
+			logger.Errorf("[%s] Proxy URL must be http or https, got %q; refusing to connect without the proxy", serverName, parsed.Scheme)
 		}
-		return fallbackDirectTransport, false
+		return blockedProxyTransport{}, false
+	}
+	if parsed.Host == "" {
+		if logger != nil {
+			logger.Errorf("[%s] Proxy URL has no host; refusing to connect without the proxy", serverName)
+		}
+		return blockedProxyTransport{}, false
 	}
 	return &http.Transport{
 		Proxy:                 http.ProxyURL(parsed),
@@ -359,22 +360,7 @@ func newUpstreamClient(cfg Config, upstream UpstreamConfig, index int, logger *L
 		streamBases = []string{baseURL}
 	}
 
-	// Resolve proxy: per-upstream transport if proxyId is set, otherwise shared
-	transport := http.RoundTripper(sharedTransport)
-	if proxy := findProxy(cfg.Proxies, upstream.ProxyID); proxy != nil {
-		var ok bool
-		transport, ok = buildProxyTransport(proxy.URL, logger, upstream.Name)
-		if ok && logger != nil {
-			// Log proxy usage (mask credentials in URL)
-			masked := proxy.URL
-			if p, err := url.Parse(proxy.URL); err == nil && p.User != nil {
-				p.User = url.UserPassword("***", "***")
-				masked = p.String()
-			}
-			logger.Infof("[%s] Using proxy: %s (%s)", upstream.Name, proxy.Name, masked)
-		}
-	}
-
+	transport := upstreamTransport(cfg.Proxies, upstream, logger)
 	if cfg.Server.ResourceProfile == lowProfile {
 		if transport == sharedTransport {
 			transport = lowSharedTransport
@@ -684,8 +670,8 @@ func (c *UpstreamClient) RequestJSON(ctx context.Context, reqCtx *RequestContext
 		payload, _ := io.ReadAll(io.LimitReader(reader, 64*1024))
 		return nil, &upstreamResponseError{StatusCode: resp.StatusCode, Method: method, Path: path, Detail: trimErrorDetail(payload)}
 	}
-	var decoded any
-	if err := json.NewDecoder(reader).Decode(&decoded); err != nil {
+	decoded, err := decodeUpstreamJSON(reader)
+	if err != nil {
 		return nil, err
 	}
 	if compressed != nil {
@@ -1072,6 +1058,7 @@ func (c *UpstreamClient) doRequestOnce(ctx context.Context, reqCtx *RequestConte
 			request.Header.Add(key, value)
 		}
 	}
+	suppressDefaultUserAgent(request.Header)
 	config := c.ConfigSnapshot()
 	// Every request carries the purpose it is sent for, because the redirect
 	// policy has to refuse a password-login body that would cross origins. The

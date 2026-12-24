@@ -314,7 +314,7 @@ func (a *App) showInstanceQuery(ctx context.Context, reqCtx *RequestContext, ins
 		return nil, true, nil
 	}
 	// The season is only mapped under a stale id of this series: find it again
-	// under the copy that replaced it (docs/stale-series-copy-repair.md).
+	// under the copy that replaced it.
 	if a.staleSeasonOwner(inst, candidates) {
 		if recovered := a.recoverStaleSeason(ctx, reqCtx, inst, instances, season, budget); recovered != "" {
 			setQueryValue(query, "SeasonId", recovered)

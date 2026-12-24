@@ -20,11 +20,11 @@ type Config struct {
 	Timeouts TimeoutsConfig
 	Proxies  []ProxyConfig
 	Upstream []UpstreamConfig
-
-	// Keep an environment-dependent default out of the saved YAML.
-	dataDirDefaulted bool
-	proxyImagesSet   bool
-	loggingLevelSet  bool
+	// dataDirSetting is dataDir as written in the file, or empty when the file
+	// leaves it out. DataDir always holds the directory in use.
+	dataDirSetting  string
+	proxyImagesSet  bool
+	loggingLevelSet bool
 }
 
 type LoggingConfig struct {
@@ -37,6 +37,9 @@ type ServerConfig struct {
 	ID              string
 	TrustProxy      bool
 	ResourceProfile string
+	// ResourceHintDismissed records that an administrator chose a profile, so
+	// the panel stops recommending the low one on small machines.
+	ResourceHintDismissed bool
 }
 
 type AdminConfig struct {
@@ -65,9 +68,10 @@ type TimeoutsConfig struct {
 	Login               int
 	HealthCheck         int
 	HealthInterval      int
-	SearchGracePeriod   int // 搜索/批量聚合宽恕期 (ms)，默认 3000
-	MetadataGracePeriod int // 元数据多实例获取宽恕期 (ms)，默认 3000
-	LatestGracePeriod   int // 最新添加宽恕期 (ms)，0=禁用
+	RetryJitterPercent  int
+	SearchGracePeriod   int // 搜索、列表与播放信息的聚合宽恕期 (ms)，默认 3000，0=等待全部服务器
+	MetadataGracePeriod int // 条目详情多副本获取宽恕期 (ms)，默认 3000，0=等待全部服务器
+	LatestGracePeriod   int // 最新添加宽恕期 (ms)，默认 0=等待全部服务器
 	// 中文：streamIdle 是单个上游媒体 Read 的空闲上限，默认 0=关闭。
 	// StreamIdle bounds one blocking upstream media Read. 0 (the default) keeps
 	// the previous behavior: no per-read watchdog. The admin panel surface is
@@ -206,13 +210,8 @@ func loadConfigStore(path string) (*ConfigStore, error) {
 	if cfg.Timeouts.HealthInterval == 0 {
 		cfg.Timeouts.HealthInterval = 60000
 	}
-	if cfg.Timeouts.SearchGracePeriod == 0 {
-		cfg.Timeouts.SearchGracePeriod = 3000
-	}
-	if cfg.Timeouts.MetadataGracePeriod == 0 {
-		cfg.Timeouts.MetadataGracePeriod = 3000
-	}
-	// LatestGracePeriod 默认 0：禁用，等待所有服务器返回
+	// The grace periods get their defaults in parseConfigYAML: an explicit 0 means
+	// "wait for every server" and must survive a restart.
 	if err := validateTimeouts(cfg.Timeouts); err != nil {
 		return nil, fmt.Errorf("config: %w", err)
 	}
@@ -231,7 +230,6 @@ func loadConfigStore(path string) (*ConfigStore, error) {
 	}
 	if cfg.DataDir == "" {
 		cfg.DataDir = defaultDataDir()
-		cfg.dataDirDefaulted = true
 	}
 	store := &ConfigStore{config: cfg, adminFingerprint: adminCredentialFingerprint(cfg.Admin.Password)}
 	if dirty {
@@ -270,25 +268,7 @@ func normalizeUpstream(upstream *UpstreamConfig, index int, cfg *Config) {
 	if upstream.SpoofClient == "" {
 		upstream.SpoofClient = "passthrough"
 	}
-	// Migrate legacy "official" spoofClient to "custom" with the original official profile values.
-	if upstream.SpoofClient == "official" {
-		upstream.SpoofClient = "custom"
-		if upstream.CustomUserAgent == "" {
-			upstream.CustomUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Emby/1.0.0"
-		}
-		if upstream.CustomClient == "" {
-			upstream.CustomClient = "Emby Web"
-		}
-		if upstream.CustomClientVersion == "" {
-			upstream.CustomClientVersion = "4.8.3.0"
-		}
-		if upstream.CustomDeviceName == "" {
-			upstream.CustomDeviceName = "Chrome Windows"
-		}
-		if upstream.CustomDeviceId == "" {
-			upstream.CustomDeviceId = "official-spoof-id"
-		}
-	}
+	migrateLegacyOfficialIdentity(upstream, cfg.Server.ID)
 	// The built-in "none" and "infuse" profiles no longer exist. Both migrate
 	// to passthrough, which waits for a real client identity instead of
 	// sending a fabricated one; any other unknown value coerces the same way
@@ -468,7 +448,11 @@ func (s *ConfigStore) Save() error {
 }
 
 func parseConfigYAML(raw string) (*Config, error) {
-	cfg := &Config{Proxies: []ProxyConfig{}, Upstream: []UpstreamConfig{}}
+	cfg := &Config{Timeouts: TimeoutsConfig{
+		RetryJitterPercent:  defaultRetryJitterPercent,
+		SearchGracePeriod:   defaultGraceMillis,
+		MetadataGracePeriod: defaultGraceMillis,
+	}, Proxies: []ProxyConfig{}, Upstream: []UpstreamConfig{}}
 	section := ""
 	inList := false
 	listName := ""
@@ -503,6 +487,7 @@ func parseConfigYAML(raw string) (*Config, error) {
 				}
 			case "dataDir":
 				cfg.DataDir = parseStringValue(val)
+				cfg.dataDirSetting = cfg.DataDir
 			}
 			continue
 		}
@@ -650,6 +635,17 @@ func parseIntValue(value string) int {
 	return n
 }
 
+// defaultGraceMillis applies when a grace period is missing, blank or not a number.
+const defaultGraceMillis = 3000
+
+func parseGraceValue(value string) int {
+	n, err := strconv.Atoi(parseStringValue(value))
+	if err != nil {
+		return defaultGraceMillis
+	}
+	return n
+}
+
 func assignSectionField(cfg *Config, section, key, value string) error {
 	switch section {
 	case "server":
@@ -662,6 +658,8 @@ func assignSectionField(cfg *Config, section, key, value string) error {
 			cfg.Server.ID = parseStringValue(value)
 		case "resourceProfile":
 			cfg.Server.ResourceProfile = parseStringValue(value)
+		case "resourceHintDismissed":
+			cfg.Server.ResourceHintDismissed = parseBoolValue(value)
 		case "trustProxy":
 			cfg.Server.TrustProxy = parseBoolValue(value)
 		}
@@ -703,12 +701,18 @@ func assignSectionField(cfg *Config, section, key, value string) error {
 			cfg.Timeouts.Login = parseIntValue(value)
 		case "healthCheck":
 			cfg.Timeouts.HealthCheck = parseIntValue(value)
+		case "retryJitterPercent":
+			n, err := strconv.Atoi(parseStringValue(value))
+			if err != nil {
+				n = -1
+			}
+			cfg.Timeouts.RetryJitterPercent = n
 		case "healthInterval":
 			cfg.Timeouts.HealthInterval = parseIntValue(value)
 		case "searchGracePeriod":
-			cfg.Timeouts.SearchGracePeriod = parseIntValue(value)
+			cfg.Timeouts.SearchGracePeriod = parseGraceValue(value)
 		case "metadataGracePeriod":
-			cfg.Timeouts.MetadataGracePeriod = parseIntValue(value)
+			cfg.Timeouts.MetadataGracePeriod = parseGraceValue(value)
 		case "latestGracePeriod":
 			cfg.Timeouts.LatestGracePeriod = parseIntValue(value)
 		case "streamIdle":
@@ -825,8 +829,8 @@ func joinQuoted(items []string) string {
 
 func renderConfigYAML(cfg *Config) string {
 	var b strings.Builder
-	if cfg.DataDir != "" && !cfg.dataDirDefaulted {
-		fmt.Fprintf(&b, "dataDir: %s\n\n", yamlStr(cfg.DataDir))
+	if cfg.dataDirSetting != "" {
+		fmt.Fprintf(&b, "dataDir: %s\n\n", yamlStr(cfg.dataDirSetting))
 	}
 	b.WriteString("server:\n")
 	fmt.Fprintf(&b, "  port: %d\n", cfg.Server.Port)
@@ -834,6 +838,9 @@ func renderConfigYAML(cfg *Config) string {
 	fmt.Fprintf(&b, "  id: %s\n", yamlStr(cfg.Server.ID))
 	if cfg.Server.ResourceProfile != "" {
 		fmt.Fprintf(&b, "  resourceProfile: %s\n", yamlStr(cfg.Server.ResourceProfile))
+	}
+	if cfg.Server.ResourceHintDismissed {
+		b.WriteString("  resourceHintDismissed: true\n")
 	}
 	if cfg.Server.TrustProxy {
 		b.WriteString("  trustProxy: true\n")
@@ -857,6 +864,7 @@ func renderConfigYAML(cfg *Config) string {
 	fmt.Fprintf(&b, "  global: %d\n", cfg.Timeouts.Global)
 	fmt.Fprintf(&b, "  login: %d\n", cfg.Timeouts.Login)
 	fmt.Fprintf(&b, "  healthCheck: %d\n", cfg.Timeouts.HealthCheck)
+	fmt.Fprintf(&b, "  retryJitterPercent: %d\n", cfg.Timeouts.RetryJitterPercent)
 	fmt.Fprintf(&b, "  healthInterval: %d\n", cfg.Timeouts.HealthInterval)
 	fmt.Fprintf(&b, "  searchGracePeriod: %d\n", cfg.Timeouts.SearchGracePeriod)
 	fmt.Fprintf(&b, "  metadataGracePeriod: %d\n", cfg.Timeouts.MetadataGracePeriod)

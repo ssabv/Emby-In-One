@@ -1,6 +1,10 @@
 package backend
 
-import "net/http"
+import (
+	"net/http"
+	"net/url"
+	"strings"
+)
 
 // Keep upstream resource URLs out of browser-facing query rewriting. In
 // particular a subtitle or transcode signature belongs to its original URL, not
@@ -18,32 +22,85 @@ func (a *App) captureStrictPlaybackFields(r *http.Request, source map[string]any
 	if req == nil || req.PlaybackNegotiation == nil {
 		return nil
 	}
-	capture := func(target map[string]any, key string) error {
+	version := mediaSourceVersionOf(source)
+	// capture reports whether the field is absent or bound.
+	capture := func(target map[string]any, key string) bool {
 		raw := playbackStringField(target, key)
 		if raw == "" {
-			return nil
+			return true
 		}
-		plan := planPlaybackDirectStream(source, raw, client, original)
+		plan := planPlaybackDirectStream(source, raw, client, original, version)
 		if plan.resourceURL == "" {
-			return hopQueryError("playback-unbound-url")
+			delete(target, key)
+			a.logDroppedPlaybackField(r, client, original, key, raw, version)
+			return false
 		}
 		req.PlaybackNegotiation.fields = append(req.PlaybackNegotiation.fields, playbackResourceField{target: target, key: key, plan: plan, attempt: playbackStringField(source, "EioAttemptId"), capability: playbackStringField(source, "EioPlaybackToken")})
-		return nil
+		return true
 	}
 	// TranscodingUrl and DeliveryUrl are the same kind of client-visible resource
 	// DTO address as Path/DirectStreamUrl: planPlaybackDirectStream validates the
 	// exact upstream target through the single client-URL decision. A URL that
-	// cannot be bound inside this item's own stream route on this upstream fails
-	// the whole strict negotiation instead of being emitted or guessed.
-	if err := capture(source, "TranscodingUrl"); err != nil {
-		return err
+	// cannot be bound to this item or this version of it on this upstream is
+	// never emitted or guessed: that one field is removed and the media itself
+	// stays playable. Only a source with no other way to play is refused.
+	if !capture(source, "TranscodingUrl") && source["SupportsDirectPlay"] == false && source["SupportsDirectStream"] == false {
+		return hopQueryError("playback-unbound-url")
 	}
 	for _, stream := range asItems(map[string]any{"Items": source["MediaStreams"]}) {
-		if err := capture(stream, "DeliveryUrl"); err != nil {
-			return err
-		}
+		capture(stream, "DeliveryUrl")
 	}
 	return nil
+}
+
+func (a *App) logDroppedPlaybackField(r *http.Request, client *UpstreamClient, original, field, raw string, version mediaSourceVersion) {
+	if a.Logger == nil || client == nil {
+		return
+	}
+	a.Logger.Warnf("playback_field_dropped trace=%s server=%s original=%s field=%s reason=playback-unbound-url address=%s shape=%s", playbackTraceID(r), client.ID, original, field, describeUnboundPlaybackURL(raw, original), describeAddressShape(raw, original, version))
+}
+
+// describeUnboundPlaybackURL classifies a refused address for the log. It never
+// repeats a host, an identifier, a credential or a query.
+func describeUnboundPlaybackURL(raw, original string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return "unparsable"
+	}
+	parts := strings.Split(strings.ToLower(parsed.Path), "/")
+	for index, part := range parts {
+		if part != "videos" && part != "audio" {
+			continue
+		}
+		if index+1 < len(parts) && parts[index+1] == strings.ToLower(original) {
+			if parsed.Host != "" {
+				return "other-origin"
+			}
+			return "unexpected-path"
+		}
+		if index+1 < len(parts) {
+			kind := "other-item"
+			if parsed.Host != "" {
+				kind = "other-item-absolute"
+			}
+			return kind + " item_id=" + describeItemIDShape(parts[index+1])
+		}
+		return "unexpected-path"
+	}
+	return "not-a-stream-route"
+}
+
+// refusePlaybackInfo answers a preparation error and records its kind: the
+// client only shows the message, which is the same for many different causes.
+func (a *App) refusePlaybackInfo(w http.ResponseWriter, r *http.Request, server, original string, err error) bool {
+	prep, ok := asPreparationError(err)
+	if !ok {
+		return false
+	}
+	if a.Logger != nil {
+		a.Logger.Warnf("playback_refused trace=%s server=%s original=%s kind=%s field=%s", playbackTraceID(r), server, original, prep.Kind, prep.Field)
+	}
+	return writePreparationError(w, err)
 }
 
 func (a *App) registerStrictPlaybackFields(r *http.Request, sources []map[string]any) error {

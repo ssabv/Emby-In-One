@@ -78,6 +78,15 @@ func projectPublicOutboundHeaders(src http.Header) http.Header {
 	return projected
 }
 
+// suppressDefaultUserAgent keeps net/http from adding its own "Go-http-client"
+// when the request has no User-Agent: a present but empty value sends no header.
+// Redirect hops copy these headers, so the rule holds for the whole chain.
+func suppressDefaultUserAgent(headers http.Header) {
+	if headers.Get("User-Agent") == "" {
+		headers["User-Agent"] = []string{""}
+	}
+}
+
 // mergePublicOutboundHeaders copies only the public transport headers of src
 // onto dst. Caller-supplied transport headers must never replace the identity
 // fields projected from the resolved snapshot.
@@ -314,9 +323,9 @@ func (c *UpstreamClient) sendOutboundHop(ctx context.Context, reqCtx *RequestCon
 			request.Header.Add(key, value)
 		}
 	}
-	// One hop on purpose: the caller reclassifies the target before fetching it.
-	// Internal targets use the upstream identity. External media targets use only
-	// public transport headers and their upstream-issued signed URL.
+	suppressDefaultUserAgent(request.Header)
+	// One hop on purpose: the caller decides what the next hop means. It may be
+	// answered here (an internal line) or handed to the player (a CDN link).
 	client := &http.Client{
 		Transport:     c.diagnosticTransport(ctx, "resource"),
 		Timeout:       0,
