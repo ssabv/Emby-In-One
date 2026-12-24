@@ -428,9 +428,10 @@ func TestAdminUpstreamProxyImagesSavedAndApplied(t *testing.T) {
 
 func TestAdminSettingsProxyImagesGetAndUpdate(t *testing.T) {
 	config := &Config{
-		Path:     filepath.Join(t.TempDir(), "config.yaml"),
-		DataDir:  "custom #1/data",
-		Playback: PlaybackConfig{Mode: "direct"},
+		Path:           filepath.Join(t.TempDir(), "config.yaml"),
+		DataDir:        "custom #1/data",
+		dataDirSetting: "custom #1/data",
+		Playback:       PlaybackConfig{Mode: "direct"},
 		Timeouts: TimeoutsConfig{
 			API:                 30000,
 			Global:              15000,

@@ -3,7 +3,7 @@
 > **Current stable: V1.4.4**
 
 [![License: GPL v3](https://img.shields.io/github/license/ArizeSky/Emby-In-One?color=blue)](LICENSE)
-[![Go](https://img.shields.io/badge/Go-1.23+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Go](https://img.shields.io/badge/Go-1.27.5+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![SQLite](https://img.shields.io/badge/SQLite-3-003B57?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
 [![Docker](https://img.shields.io/badge/Docker-20.10+-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
 [![GitHub Release](https://img.shields.io/github/v/release/ArizeSky/Emby-In-One?color=green)](https://github.com/ArizeSky/Emby-In-One/releases)
@@ -29,6 +29,7 @@ Based on Go language, it implements a multi-server Emby aggregation proxy — me
 - [Admin Panel](#admin-panel)
 - [SSH Management Menu](#ssh-management-menu)
 - [Data Directory Description](#data-directory-description)
+- [Backup and Restore](#backup-and-restore)
 - [FAQ](#faq)
 - [Disclaimer](#disclaimer)
 - [Project Architecture](#project-architecture-developer-reference)
@@ -76,6 +77,7 @@ Based on Go language, it implements a multi-server Emby aggregation proxy — me
 **Operations**
 
 - **Admin panel and SSH menu** — Manage upstreams, users and settings from the Web admin panel or the SSH menu, for binary and Docker deployments; the Release installer backs up before upgrading and restores automatically if the new version fails to start.
+- **Backup and restore** — Back up configuration, users and watch history from the admin panel, manually or on a schedule, to a local directory, S3-compatible storage and WebDAV, with encryption and one-click restore. See [Backup and Restore](#backup-and-restore).
 
 ---
 
@@ -161,7 +163,9 @@ This route compiles on the local machine. Allow enough build resources and acces
 
 ### Method 4: Run Go Source (For Developers)
 
-Requires Go 1.23+ and a C toolchain for SQLite's CGO support (on Debian/Ubuntu, install the C toolchain with `sudo apt install build-essential`).
+Requires Go 1.27.5+ and a C toolchain for SQLite's CGO support (on Debian/Ubuntu, install the C toolchain with `sudo apt install build-essential`).
+
+Docker source builds use Go from the builder image. For direct builds, an older Go installation can download the required toolchain with `GOTOOLCHAIN=auto`. If offline or the download fails, install Go 1.27.5 or later first and verify with `go version` in the project directory.
 
 ```bash
 mkdir -p config data
@@ -176,7 +180,7 @@ go run ./cmd/emby-in-one
 - **Web client:** `/web/`, using a regular user created by the administrator. Administrator accounts cannot sign in to the Web client.
 - **Web appearance:** light/dark/system modes, dark by default; the player stays dark. Administrators can install, update, enable/disable, set defaults and preview theme packages (a single ZIP upload, up to 1.5 MiB). Packages allow only restricted colors, radius, density and PNG/JPEG assets, never executable code. Signed-in preferences are saved to the account and read on login/refresh across devices; anonymous preferences stay browser-local. See the [theme package guide](docs/web-theme-format.md).
 - **Player theme v2:** configure played, buffered, track and thumb colors while retaining v1 compatibility. See the [v2 format guide](docs/web-theme-format-v2.md) and [complete example](docs/theme-example-v2/).
-- **Experimental large cache:** enable `playback.dualCache` in the admin global settings; disabled by default and limited to eligible MSE on-demand playback. HLS, non-MSE paths and audio-only containers are outside full admission coverage. Media the strict plan cannot yet account for (such as H.264/HEVC in TS, which needs Annex B conversion) automatically replays the same direct stream on ordinary MSE, and the playback information panel shows "not enabled" with the reason. The 300MB budget excludes internal browser SourceBuffer memory; 120 seconds is a ceiling, not a guarantee.
+- **Experimental large cache:** enable `playback.dualCache` in the admin global settings; disabled by default and limited to eligible MSE on-demand playback. HLS, non-MSE paths and audio-only containers are outside full admission coverage. H.264/HEVC in TS is supported (HEVC depends on the browser's MSE support). Media the strict plan cannot yet account for (such as a TS whose codec parameters change mid-stream) automatically replays the same direct stream on ordinary MSE, and the playback information panel shows "not enabled" with the reason. The 300MB budget excludes internal browser SourceBuffer memory; 120 seconds is a ceiling, not a guarantee.
 - **Watch Together (optional):** set `watchParty: true` under `playback` in `config.yaml` to enable it (off by default). Rooms live in memory only and must be recreated after a restart.
 - **Emby clients:** use the address through which you actually expose the service.
 
@@ -321,7 +325,7 @@ Then visit `https://media.example.com/web` (Web client) and `https://media.examp
 - The managed installers require Linux and root. Windows and macOS can run Compose manually with Docker Desktop for development and testing.
 
 **Go Source Build:**
-- Go 1.23+
+- Go 1.27.5+
 - C Toolchain (CGO used for SQLite): Debian/Ubuntu run `apt install build-essential`
 
 ---
@@ -356,8 +360,9 @@ timeouts:
   login: 30000           # Upstream login timeout (ms) — applies to login and API-key validation; exceeding it fails the login
   healthCheck: 30000     # Health check timeout (ms) — applies to reconnect probes of offline servers
   healthInterval: 60000  # Health check interval (ms)
-  searchGracePeriod: 3000     # Grace period for search, multi-version detail and PlaybackInfo aggregation — wait for other servers after the first usable result (ms), 0 disables it
-  metadataGracePeriod: 3000   # Metadata fetch grace period (ms), 0 disables it
+  retryJitterPercent: 30  # Retry jitter percentage, 0–50, 0 disables jitter
+  searchGracePeriod: 3000     # Grace period for search and PlaybackInfo aggregation — wait for other servers after the first usable result (ms), 0 waits for all servers
+  metadataGracePeriod: 3000   # Item detail (metadata) grace period — wait for versions from other servers after the first usable one (ms), 0 waits for all servers
   latestGracePeriod: 0        # "Latest Added" grace period — 0 means wait for all servers (ms)
   streamIdle: 0               # Idle bound for one upstream media read (ms); 0 disables it and slow reads are unaffected
 
@@ -401,11 +406,21 @@ The "Web large cache (in testing)" switch also lives in the admin panel's global
 
 The strict path now propagates MSE startup/replay failures to the playback call; a startup wait exceeding 30 seconds reports failure, never assumed success. Pausing no longer cancels in-flight seek admission. MP4 HEVC/AV1/Opus/VVC/VP9/FLAC/ESDS native extradata, Matroska track CodecPrivate and non-image attachments now use slot admission/final-release accounting (FLAC selects its final payload before native allocation). Matroska image attachments use pre-allocation admission and real AVBuffer last-reference release, not an extradata slot. This does not establish strict MSE playback support for every codec, nor complete header/side-data coverage; synthetic AV1/Opus samples still fail explicitly on unsupported mux-planner capabilities.
 
+### Real-time performance
+
+The admin panel's overview page shows CPU usage, memory usage, requests in progress and forwarded media traffic for the last 5 minutes, updated every 2 seconds. CPU and memory show both this program and the whole machine; when a container has resource limits, the figures are relative to those limits. Expand the details section for uptime, cache usage, database size and more.
+
+Data is collected only while the page is open. It is not written to the database and is cleared when the page is closed or reloaded. Direct playback (302) does not pass through this machine and is not counted as forwarded traffic. On systems other than Linux, some figures are shown as unknown.
+
 ### Low-resource mode
 
 Choose low-resource mode in the admin panel or set `resourceProfile: low` under `server` in the configuration file. The default is `standard`. **Restart after changing this setting.**
 
-This mode targets machines with 1–2 CPU cores and 1–2 GB of RAM. It reduces cache sizes, scan windows and concurrency. Cold home loads and large library browsing may take longer. Fewer cache hits can increase upstream requests. Unplayed counts may more often be unknown. Partial totals are lower bounds. Scans can resume only while their snapshots remain cached, and very large listings may stay incomplete. For large libraries across multiple upstreams, we still recommend at least 2 cores and 4 GB of RAM.
+In standard mode, the overview page recommends low-resource mode when at most 2 GB of memory or fewer than 2 CPU cores are available. The program never switches on its own, and the recommendation disappears once you choose "enable and restart" or keep standard mode.
+
+After changing the resource mode in the global settings, use "Restart now" (立即重启) on the overview page. The program finishes open requests (waiting up to about 10 seconds) and then starts itself again. Running playback is interrupted; logins are kept. This works with systemd, Docker and when the program is run directly; on Windows, restart it manually.
+
+This mode targets machines with 1–2 CPU cores and 1–2 GB of RAM. It reduces cache sizes, scan windows and concurrency. Large libraries may need several loads before they are complete. Fewer cache hits can increase upstream requests. Unplayed counts may more often be unknown. Partial totals are lower bounds. Scans can resume only while their snapshots remain cached, and very large listings may stay incomplete. For large libraries across multiple upstreams, we still recommend at least 2 cores and 4 GB of RAM.
 
 Low-resource mode allows two concurrent metadata lookups per request. Queue time counts toward the global timeout for libraries, categories and search hints. Continue Watching prioritizes batch lookups. If the request budget runs out, confirmed items are returned with `X-EIO-Incomplete-Reason: metadata-budget`.
 
@@ -578,7 +593,7 @@ Authentication decision and fault tolerance logic:
 
 An upstream can configure **multiple streaming lines** (`streamingUrls`, an ordered list): the first entry is the primary line, the rest are fallbacks. All lines must point to the same Emby server (multiple lines are multiple routes to one server, not mirrored servers — transcoding sessions live on the server itself, so switching lines across mirrors causes 404s).
 
-- **Streaming line failover**: the proxy tries available lines in configured order and switches to a fallback on a connect-level failure (refused / timeout / TLS error); any HTTP status the upstream returns is not a line failure. With multiple lines, the health check probes the lines that differ from the API address; a failure mark expires after 60 seconds, and when every line is marked failed the proxy returns to the configured order.
+- **Streaming line failover**: the proxy tries available lines in configured order and switches to a fallback on a connect-level failure (refused / timeout / TLS error); any HTTP status the upstream returns is not a line failure. With multiple lines, the health check probes the lines that differ from the API address with that upstream's client User-Agent (no probing until one is available); a failure mark expires after 60 seconds, and when every line is marked failed the proxy returns to the configured order.
 - When left empty the stream base equals `url` (the front-end address), same as a single `streamingUrl`.
 
 ### Client Identity Explained (`spoofClient`)
@@ -591,7 +606,7 @@ An upstream can configure **multiple streaming lines** (`streamingUrls`, an orde
  | `custom` | Custom value (required) | Custom value | Servers needing complete control over client markings |
 | `resident` | Fixed resident identity | Resident identity value | Servers that need multiple servers to share one stable, controllable identity |
 
- > **Note**: The `official` mode from V1.2 has been automatically migrated to `custom` in V1.3, using the original Emby Web official client's default values. As of V1.4.4 the built-in `none` (Emby Aggregator) and `infuse` (fabricated Infuse) modes are removed, and existing configurations migrate to `passthrough` automatically.
+ > **Note**: The `official` mode from V1.2 has been automatically migrated to `custom` in V1.3. As of V1.4.5, unmodified migrated defaults use the Hills Windows client identity, with a device name and device ID that are random per installation and upstream and stay the same afterwards. As of V1.4.4 the built-in `none` (Emby Aggregator) and `infuse` (fabricated Infuse) modes are removed, and existing configurations migrate to `passthrough` automatically.
  >
  > **Current behavior**: In `custom` mode, the configured `User-Agent`, `X-Emby-Client`, `X-Emby-Client-Version`, `X-Emby-Device-Name`, and `X-Emby-Device-Id` are applied to upstream login, normal API requests, health checks, image proxying, and stream proxying. After saving in the admin panel, these values are persisted to the config file and correctly restored when editing the upstream again. `customUserAgent` is required — a custom identity without a User-Agent would degrade into a UA-less outbound request, which is exactly the behaviour that was removed.
 
@@ -675,7 +690,10 @@ Each upstream Item ID is mapped globally to a lone virtual ID — 16 random byte
 
 ## Health Check
 
-- Operates `GET /System/Info/Public` **in parallel** across all upstreams every 60 seconds (configurable via `timeouts.healthInterval`)
+- Health checks use a base interval of 60 seconds, configurable via `timeouts.healthInterval`. Offline upstreams retry automatically after their backoff expires.
+- A 401 doubles the delay from 1 minute to 24 hours per account, even if the device changes. A 403 doubles it from 1 minute to 6 hours per identity. When an authenticated user searches or browses, an authorized upstream participating in aggregation and offline after a 403 can retry in the background if no login has been attempted for an hour. Manual reconnects and connection tests can run immediately.
+- A 429 honors `Retry-After` up to 24 hours or doubles the delay from 1 to 30 minutes without that header. Network and 5xx errors back off from 15 seconds to 5 minutes.
+- `timeouts.retryJitterPercent` defaults to 30. Login retries, health checks and failed episode inventory refreshes add a random delay of up to this percentage of the base interval, capped at one extra hour. With jitter enabled, consecutive logins in one health check are spaced 0–3 seconds apart. Changes apply to newly calculated delays.
 - Passthrough servers preferentially apply the server's prior successful login headers (persisted storage), relying next on the most recently captured headers guarding against nginx declines
 - Traces logs on state alterations (ONLINE → OFFLINE / OFFLINE → ONLINE)
 - Timers for health assessment instantly clear during graceful shutdowns
@@ -770,8 +788,9 @@ Access `http://your-ip:8096/admin`, logging in with the admin credentials from t
 | **Upstream Nodes** | Compare playback and image routes, drag the handle to reorder nodes, or select the bell to set a reminder. Add, edit or reconnect a server, switch aggregation on or off, and set its playback limit (`maxConcurrent`). Expand a row to see activity or delete a node. |
 | **Current Playback** | Read-only view of the playback units counted against the concurrency limit: per-server usage / limit, and for each unit the user, state (playing / reserved / switching / no session / external player), item ID, last heartbeat and remaining lifetime; refreshes every 10 seconds (can be turned off) |
 | **User Mgmt** | Create, edit, enable/disable, delete regular users, and configure accessible servers, the parental rating cap, blocking unrated items and hidden home libraries |
-| **Network Proxies** | HTTP/HTTPS proxy pool management, supports one-click connectivity testing |
+| **Network Proxies** | HTTP/HTTPS proxy pool management, supports one-click connectivity testing; a proxy in use by an upstream cannot be deleted, and an upstream whose proxy is unusable stays offline instead of connecting directly |
 | **Global Settings** | System name, default playback mode, Web large cache, admin account, timeout & grace period configuration; changing the admin username or password requires the current password |
+| **Backup and Restore** | Manual and scheduled backups, destinations (local directory / S3 / WebDAV), encryption, download, upload and restore; see [Backup and Restore](#backup-and-restore) |
 | **Runtime Logs** | Filter the latest 500 entries by level, keyword or trace ID. Follow one request across log levels, download logs or clear the log. |
 
 > The admin panel sidebar displays the current running version number. For adding/editing `spoofClient: passthrough` upstreams (password or API key), if there is no captured client identity available, the admin API will still save the configuration but return a warning, keeping the upstream as offline until the admin logs in once with a real client and triggers automatic retry; a brand-new deployment can also switch to `custom` mode and define the identity explicitly.
@@ -829,6 +848,17 @@ All APIs require authentication (`X-Emby-Token` header or `api_key` query parame
 | PUT | `/admin/api/users/:id` | Modify a regular user |
 | DELETE | `/admin/api/users/:id` | Delete a regular user (auto-clears watch data) |
 | POST | `/admin/api/logout` | Admin logout |
+| GET | `/admin/api/backup` | Backup settings, latest results, current job and restore state (never returns secrets) |
+| PUT | `/admin/api/backup/settings` | Save backup settings (requires the current admin password) |
+| POST | `/admin/api/backup/test` | Test whether a destination can be written, read and deleted from |
+| POST | `/admin/api/backup/run` | Back up to every enabled destination now |
+| GET | `/admin/api/backup/archives/:target` | List the backups at a destination (`local` / `s3` / `webdav`) |
+| DELETE | `/admin/api/backup/archives/:target/:name` | Delete a backup |
+| POST | `/admin/api/backup/download` | Get a single-use download link (requires the current admin password) |
+| POST / PUT | `/admin/api/backup/upload`, `/admin/api/backup/upload/:id?offset=N` | Upload a backup file in pieces |
+| POST | `/admin/api/backup/restore/prepare` | Read and check a backup without changing any data |
+| POST | `/admin/api/backup/restore/apply` | Confirm the restore and restart (requires the current admin password) |
+| DELETE | `/admin/api/backup/restore` | Cancel a restore that has not run yet, or clear the last restore result |
 
 ---
 
@@ -862,9 +892,54 @@ Runtime directories:
   - `captured-headers.json` — Passthrough client headers persistence
   - `ua-library.json` — Recently captured and resident client identity library
   - `themes/` — Installed theme resources and quarantine/staging content
+  - `backup.json` — Backup settings (including S3 and WebDAV credentials); never part of a backup
+  - `backups/` — Default directory for local backups
+  - `restore/`, `backup-work/` — Temporary content while restoring and backing up
   - `emby-in-one.log` — Log file and its rotated backups
 
 The actual location of `data/` can be changed with the top-level [`dataDir`](#data-directory-datadir) key in the config file.
+
+---
+
+## Backup and Restore
+
+Configure it under "备份与恢复" (Backup and Restore) in the admin panel. Scheduled backups are off by default. The service keeps running during a backup.
+
+**Contents**: `config.yaml`, the database (users, watch history, favorites, playlists, ID mappings and so on), login tokens, client UAs and installed themes. Logs, media files and the backup settings themselves are not included.
+
+**Destinations** (several can be enabled at once):
+
+| Destination | Use with |
+|-------------|----------|
+| Local directory | `backups/` in the data directory by default, or the absolute path of a mounted NAS (SMB / NFS), external drive or rclone mount. With Docker, map the directory into the container first |
+| S3-compatible storage | AWS S3, Cloudflare R2 (region `auto`), Backblaze B2, MinIO, Alibaba Cloud OSS, Tencent Cloud COS and others |
+| WebDAV | Nextcloud, Jianguoyun (with an app password), Synology and others; other cloud drives through AList, OpenList or `rclone serve webdav` |
+
+Backups can also be downloaded to your computer from the panel. S3 and WebDAV can use a proxy from "Network Proxies".
+
+- **Schedule**: runs every 1–30 days at a set time (server time zone). Each destination keeps the latest N scheduled backups (7 by default); manual backups are never deleted automatically. A failed destination is retried without affecting the others.
+- **Encryption**: backups contain upstream accounts and passwords. A backup password (at least 8 characters) is required when S3 or WebDAV is enabled. **Keep the backup password somewhere else: without it, a backup cannot be restored on another machine.**
+
+**Restore**: choose an existing backup in the panel or upload a backup file, check its details and confirm. The program first backs up the current data locally, then restarts and swaps the backup in. If it cannot start with the restored data, it returns to the previous data automatically.
+
+- The admin account, password and logins become those of the backup. The port, data directory and backup settings of the current machine stay.
+- On Windows, restart the program manually to apply the restore.
+- To move to a new machine, install, log in to the panel, then upload and restore the backup from the old machine.
+
+When the admin panel is not reachable, restore from the command line, then restart the service to apply it. The backup password is asked for if the backup is encrypted:
+
+```bash
+# Binary deployment
+cd /opt/emby-in-one
+sudo ./emby-in-one --restore /path/to/eio-backup-xxxx.tar.gz.enc
+sudo systemctl restart emby-in-one
+
+# Docker: put the backup file into the data/ directory first
+docker exec -it <container> ./emby-in-one --restore /app/data/eio-backup-xxxx.tar.gz.enc
+docker restart <container>
+```
+
+The command line does not make another backup. The replaced files are kept in `data/restore/previous/`; delete them once everything works.
 
 ---
 
@@ -912,6 +987,8 @@ Possible causes:
 - Default search grace period is 3 seconds — after the first server responds, up to 3 more seconds are allowed for remaining servers; timed-out server data is silently backfilled in the background
 - If upstream servers have generally high latency, increase `searchGracePeriod` and `metadataGracePeriod` in the admin panel "Global Settings" or `config.yaml` `timeouts` section
 - `latestGracePeriod` defaults to 0 (wait for all servers); set to a positive value if "Latest Added" on the home page loads slowly
+- After a server times out twice in a row on the same kind of list, lists no longer wait out the full timeout for it and are marked incomplete; normal waiting resumes once it answers again
+- "Latest Added" for a single library shows its previous result (at most 10 minutes old) while the server is slow or failing
 - Check logs for `timeout` or `abort` keywords
 - You can also increase `api` (single request timeout) and `global` (aggregation total timeout) values
 
@@ -957,6 +1034,8 @@ Emby-In-One/
 │   ├── admin.js            Main admin module
 │   ├── admin-activity.js   Upstream viewing-activity management
 │   ├── admin-theme.js      Theme management
+│   ├── admin-metrics.js    Real-time performance
+│   ├── admin-backup.js     Backup and restore
 │   ├── web/               Web client, playback sessions, subtitles and appearance modules
 │   └── vendor/            Local static assets, including the maintained web/libmedia/ player and Worker/WASM files
 ├── web-src/                Maintained player shared-module sources, synchronized with vendor; not served directly

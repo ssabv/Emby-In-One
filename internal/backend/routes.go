@@ -34,6 +34,7 @@ func (a *App) Handler() http.Handler {
 	a.registerWatchRoomRoutes(mux)
 	a.registerSessionAndUserStateRoutes(mux)
 	a.registerThemeRoutes(mux)
+	a.registerBackupRoutes(mux)
 	// Fixed-path client compatibility entries (/Users/Me, /Users/Query,
 	// /Users/Prefixes, /Users/ItemAccess, /Users/CopyDataOptions, /Items/Intros)
 	// and the two client preference families. They are answered locally and
@@ -45,6 +46,8 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("GET /admin/api/client-info", a.withContext(a.requireAdmin(a.handleAdminClientInfo)))
 	mux.HandleFunc("GET /admin/api/status", a.withContext(a.requireAdmin(a.handleAdminStatus)))
 	mux.HandleFunc("POST /admin/api/id-mappings/rebuild", a.withAdminMutation(a.withContext(a.requireAdmin(a.handleAdminIDMappingsRebuild))))
+	mux.HandleFunc("POST /admin/api/restart", a.withAdminMutation(a.withContext(a.requireAdmin(a.handleAdminRestart))))
+	mux.HandleFunc("GET "+adminMetricsPath, a.withContext(a.requireAdmin(a.handleAdminMetrics)))
 	mux.HandleFunc("GET /admin/api/upstream", a.withContext(a.requireAdmin(a.handleAdminUpstreamList)))
 	mux.HandleFunc("POST /admin/api/upstream", a.withAdminMutation(a.withContext(a.requireAdmin(a.handleAdminUpstreamCreate))))
 	mux.HandleFunc("PUT /admin/api/upstream/{id}", a.withAdminMutation(a.withContext(a.requireAdmin(a.handleAdminUpstreamUpdate))))
@@ -113,7 +116,7 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("/", a.withContext(a.requireAuth(a.handleFallbackProxy)))
 
 	handler := a.bodyLimitMiddleware(a.loggingMiddleware(a.prefixCompatMiddleware(a.corsMiddleware(mux))))
-	return a.rebuildBarrierMiddleware(handler)
+	return a.inFlightMiddleware(a.rebuildBarrierMiddleware(handler))
 }
 
 func (a *App) rebuildBarrierMiddleware(next http.Handler) http.Handler {

@@ -18,6 +18,7 @@ func newLineTestClient(follow bool, transport lineTestTransport) *UpstreamClient
 	c := newUpstreamClient(Config{}, UpstreamConfig{
 		URL: "http://api.test", FollowRedirects: follow,
 		StreamingURLs: []string{"http://primary.test", "http://backup.test"},
+		SpoofClient:   "custom", CustomUserAgent: "ProbeTest/1.0",
 	}, 0, nil)
 	c.transport = transport
 	return c
@@ -45,7 +46,7 @@ func TestStreamProbeMeasuresOnlyConfiguredLine(t *testing.T) {
 				}
 				return nil, errors.New("target unavailable")
 			})
-			c.probeStreamBases(context.Background())
+			c.probeStreamBases(context.Background(), nil)
 			if !slices.Equal(hosts, []string{"primary.test", "backup.test"}) {
 				t.Errorf("probe hosts = %v", hosts)
 			}
@@ -127,7 +128,7 @@ func TestStreamProbeCancellationIsNotLineFailure(t *testing.T) {
 		cancel()
 		return nil, r.Context().Err()
 	})
-	c.probeStreamBases(ctx)
+	c.probeStreamBases(ctx, nil)
 	if !slices.Equal(c.streamBaseCandidates(), c.StreamBaseURLs) {
 		t.Fatal("stopping the probe marked a line dead")
 	}
@@ -163,10 +164,10 @@ func TestStreamFirstHopTimeoutUsesBackupOnlyForLiveCaller(t *testing.T) {
 	}
 }
 
-func TestInvalidProxyTransportStaysDirect(t *testing.T) {
+func TestInvalidProxyTransportFailsClosed(t *testing.T) {
 	cfg := Config{Proxies: []ProxyConfig{{ID: "proxy", URL: "invalid://proxy.test"}}}
 	client := newUpstreamClient(cfg, UpstreamConfig{URL: "http://api.test", ProxyID: "proxy"}, 0, nil)
-	if client.transport != fallbackDirectTransport || client.httpClient.Transport != fallbackDirectTransport {
-		t.Fatal("client discarded the direct fallback transport")
+	if _, ok := client.transport.(blockedProxyTransport); !ok {
+		t.Fatalf("client transport = %T, want blockedProxyTransport", client.transport)
 	}
 }

@@ -3,7 +3,7 @@
 > **当前稳定版：V1.4.4**
 
 [![License: GPL v3](https://img.shields.io/github/license/ArizeSky/Emby-In-One?color=blue)](LICENSE)
-[![Go](https://img.shields.io/badge/Go-1.23+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Go](https://img.shields.io/badge/Go-1.27.5+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![SQLite](https://img.shields.io/badge/SQLite-3-003B57?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
 [![Docker](https://img.shields.io/badge/Docker-20.10+-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
 [![GitHub Release](https://img.shields.io/github/v/release/ArizeSky/Emby-In-One?color=green)](https://github.com/ArizeSky/Emby-In-One/releases)
@@ -29,6 +29,7 @@
 - [管理面板](#管理面板)
 - [SSH 管理菜单](#ssh-管理菜单)
 - [数据目录说明](#数据目录说明)
+- [备份与恢复](#备份与恢复)
 - [常见问题](#常见问题)
 - [免责声明](#免责声明)
 - [项目架构](#项目架构-供开发者查阅)
@@ -56,7 +57,7 @@
 - **智能去重** — 同一影片或剧集合并为一条，保留多版本片源，按元数据优先级选择展示信息。
 - **播放交付** — 支持直连上游、EIO 中转和由 EIO 查找直链后跳转。详见[播放模式详解](#播放模式详解)。
 - **客户端身份** — 使用管理员真实客户端的身份与上游通信，或为每台上游自定义身份；采集到身份前不登录上游，避免产生虚假设备记录。
-- **网络代理池** — 每台上游可单独配置 HTTP/HTTPS 代理，并可一键测试连通性。
+- **网络代理池** — 每台上游可单独配置 HTTP/HTTPS 代理，并可一键测试连通性；代理不可用时停止连接该上游，不会改为直连。
 - **会话稳定** — 本站登录不会因长时间空闲失效，上游 Token 过期时自动重新登录。
 
 **多用户**
@@ -76,6 +77,7 @@
 **运维**
 
 - **管理面板与 SSH 菜单** — 在 Web 管理面板或 SSH 菜单中管理上游、用户与设置，支持二进制与 Docker 部署；Release 安装器升级前自动备份，新版本启动失败时自动恢复。
+- **备份与恢复** — 在管理面板手动或定时备份配置、用户与观看记录，可保存到本机目录、S3 兼容存储和 WebDAV，支持加密，并可在面板中一键恢复，详见[备份与恢复](#备份与恢复)。
 
 ---
 
@@ -161,7 +163,9 @@ sudo bash install.sh --mode source
 
 ### 方式四：Go 源码运行（适合开发者）
 
-需要 Go 1.23+ 和 C 编译链，SQLite 使用 CGO（Debian/Ubuntu 可运行 `sudo apt install build-essential` 安装 C 编译链）。
+需要 Go 1.27.5+ 和 C 编译链，SQLite 使用 CGO（Debian/Ubuntu 可运行 `sudo apt install build-essential` 安装 C 编译链）。
+
+Docker 源码安装使用构建镜像内的 Go，宿主机无需安装 Go。直接运行源码时，较旧的 Go 可通过 `GOTOOLCHAIN=auto` 下载工具链。离线或下载失败时，请预装 Go 1.27.5 或更高版本，再在项目目录运行 `go version` 确认。
 
 ```bash
 mkdir -p config data
@@ -176,7 +180,7 @@ go run ./cmd/emby-in-one
 - **Web 客户端**：`/web/`，使用管理员创建的普通用户；管理员账号不能登录 Web 客户端。
 - **Web 外观**：支持明亮/暗色/跟随系统，默认暗色；播放器保持深色。管理员可安装、更新、启停、设置默认及预览主题包（上传单一 ZIP，上限 1.5 MiB）；包内只允许受限配色、圆角、密度及 PNG/JPEG，不执行代码。登录用户的偏好保存在账号中，登录/刷新时跨设备读取；匿名偏好仅本机缓存。见[主题包指南](docs/web-theme-format.md)。
 - **播放器主题 v2**：支持已播、缓冲、底轨和滑块配色，兼容 v1 包。见[v2 格式说明](docs/web-theme-format-v2.md)和[完整示例](docs/theme-example-v2/)。
-- **实验性大缓存**：在管理面板全局设置开启 `playback.dualCache`，默认关闭，仅适用于符合条件的 MSE 点播；HLS、非 MSE 与纯音频容器不在完整准入覆盖范围内。严格计划暂不支持的媒体（如 H.264/HEVC 的 TS，需要 Annex B 转换）会自动改用普通 MSE 播放同一直连流，播放信息面板显示「未启用」及原因。300MB 预算不含浏览器内部 SourceBuffer 内存，120 秒是上限而非保证。
+- **实验性大缓存**：在管理面板全局设置开启 `playback.dualCache`，默认关闭，仅适用于符合条件的 MSE 点播；HLS、非 MSE 与纯音频容器不在完整准入覆盖范围内。支持 H.264/HEVC 的 TS（HEVC 取决于浏览器的 MSE 支持）；严格计划暂不支持的媒体（如播放中途更换编码参数的 TS）会自动改用普通 MSE 播放同一直连流，播放信息面板显示「未启用」及原因。300MB 预算不含浏览器内部 SourceBuffer 内存，120 秒是上限而非保证。
 - **一起看（可选）**：在 `config.yaml` 的 `playback` 下设置 `watchParty: true` 后启用，默认关闭；房间只保存在内存中，重启后需要重新创建。
 - **Emby 客户端**：填写实际对外提供服务的地址。
 
@@ -329,7 +333,7 @@ sudo nginx -t && sudo systemctl reload nginx
 - 托管安装脚本需要 Linux 和 root。Windows、macOS 可用 Docker Desktop 手工运行 Compose，用于开发测试。
 
 **Go 源码编译：**
-- Go 1.23+
+- Go 1.27.5+
 - C 编译链（CGO 用于 SQLite）：Debian/Ubuntu 运行 `apt install build-essential`
 
 ---
@@ -364,8 +368,9 @@ timeouts:
   login: 30000           # 上游登录超时（ms）——作用于登录与 API Key 校验，超过即判为登录失败
   healthCheck: 30000     # 健康检查超时（ms）——作用于离线服务器的重连探测
   healthInterval: 60000  # 健康检查间隔（ms）
-  searchGracePeriod: 3000     # 搜索、多版本详情与播放信息的聚合宽恕期——收到首个可用结果后继续等待其他服务器的时长（ms），0 表示禁用
-  metadataGracePeriod: 3000   # 元数据获取宽恕期（ms），0 表示禁用
+  retryJitterPercent: 30  # 重试随机延迟百分比，0–50，0 关闭
+  searchGracePeriod: 3000     # 搜索与播放信息的聚合宽恕期——收到首个可用结果后继续等待其他服务器的时长（ms），0 表示等待全部服务器
+  metadataGracePeriod: 3000   # 条目详情（元数据）宽恕期——首个可用版本返回后，继续等待其他服务器版本的时长（ms），0 表示等待全部服务器
   latestGracePeriod: 0        # "最新添加"宽恕期——0 表示等待全部服务器（ms）
   streamIdle: 0               # 单个上游媒体读取的空闲上限（ms），0=关闭；仅用于检测上游停流，不影响正常慢读
 
@@ -411,11 +416,21 @@ upstream:
 
 严格路径现在会把 MSE 初始化／重播失败传回播放调用；启动等待超过 30 秒时报告失败，而不是假定成功。暂停不再取消在途 seek 的准入等待。MP4 HEVC／AV1／Opus／VVC／VP9／FLAC／ESDS native extradata、Matroska track CodecPrivate 及非图片附件已接入槽位准入与最终释放计账（FLAC 在 native 分配前选定最终 payload）。Matroska 图片附件采用分配前准入与真实 AVBuffer 最后引用释放，不走 extradata 槽位。这不代表每种 codec 均支持严格 MSE 播放，也不代表 header／side-data 已全部覆盖；AV1／Opus 合成素材仍会因 mux planner 能力不足明确失败。
 
+### 实时性能
+
+管理面板「系统概览」显示最近 5 分钟的 CPU 占用、内存占用、处理中的请求数和媒体转发流量，每 2 秒更新一次。CPU 和内存同时显示本程序与整机的用量；容器设有资源限额时，按容器限额计算。展开「详细信息」可查看运行时间、缓存用量、数据库大小等。
+
+数据只在打开该页面时采集，不写入数据库，关闭或刷新页面后清空。直连播放（302）的流量不经过本机，不计入转发流量。非 Linux 系统上，部分数据显示为未知。
+
 ### 低配模式
 
-在管理面板的系统设置中选择「低配」，或在配置文件的 `server` 下设置 `resourceProfile: low`。默认值是 `standard`。**修改后需重启。**
+在管理面板的「全局设置」中选择「低配」，或在配置文件的 `server` 下设置 `resourceProfile: low`。默认值是 `standard`。**修改后需重启。**
 
-低配模式适合 1–2 核、1–2 GB 内存的机器。它会缩小缓存和单轮扫描范围，减少并发。冷启动首页和大库浏览可能更慢，缓存命中率下降时上游请求会增多。未看集数更容易显示为未知。部分结果的总数只是下界，只有快照仍保留时才能续扫，超大列表可能持续显示不完整。多上游大库仍建议至少 2 核、4 GB 内存。
+当前为标准模式，且可用内存不超过 2 GB 或可用 CPU 不足 2 核时，「系统概览」会建议启用低配模式。程序不会自行切换；选择「启用低配模式并重启」或「保持标准模式」后不再提示。
+
+在「全局设置」中修改资源模式后，可在「系统概览」点击「立即重启」。程序会先结束现有请求（最多等待约 10 秒），再自行重新启动，正在播放的视频会中断，登录状态保留。该功能适用于 systemd、Docker 和直接运行的方式；Windows 需手动重启。
+
+低配模式适合 1–2 核、1–2 GB 内存的机器。它会缩小缓存和单轮扫描范围，减少并发。大媒体库可能需要多次加载才完整，缓存命中率下降时上游请求会增多。未看集数更容易显示为未知。部分结果的总数只是下界，只有快照仍保留时才能续扫，超大列表可能持续显示不完整。多上游大库仍建议至少 2 核、4 GB 内存。
 
 低配模式下，每个请求最多并行查询两路元数据。媒体库、分类和搜索提示的排队时间计入全局超时。继续观看优先批量查询，预算耗尽时保留已确认结果，并通过 `X-EIO-Incomplete-Reason: metadata-budget` 标明原因。
 
@@ -588,7 +603,7 @@ V1.4 新增多用户支持，允许管理员创建多个普通用户，每个用
 
 上游可以配置**多条推流线路**（`streamingUrls`，有序列表）：第 1 条为主线路，其余为备用。所有线路必须指向同一台 Emby 服务器（多条线路 = 到同一服务器的多条路由，而不是多台镜像服务器——转码会话存在服务器本地，跨镜像切换线路会导致 404）。
 
-- **推流线路切换**：代理按配置顺序尝试可用线路，连接级故障（拒绝 / 超时 / TLS 错误）切换到备用线路，上游返回的 HTTP 状态不算线路故障。多线路时健康检查会探测区别于 API 地址的线路；失败标记 60 秒后过期，全部线路被标记失败时恢复按配置顺序尝试。
+- **推流线路切换**：代理按配置顺序尝试可用线路，连接级故障（拒绝 / 超时 / TLS 错误）切换到备用线路，上游返回的 HTTP 状态不算线路故障。多线路时健康检查会使用该上游的客户端 UA 探测区别于 API 地址的线路（尚无可用 UA 时不探测）；失败标记 60 秒后过期，全部线路被标记失败时恢复按配置顺序尝试。
 - 留空时与 `url`（前端地址）一致，行为与单条 `streamingUrl` 相同。
 
 ### 客户端身份详解 (`spoofClient`)
@@ -601,7 +616,7 @@ V1.4 新增多用户支持，允许管理员创建多个普通用户，每个用
  | `custom` | 自定义值（必填） | 自定义值 | 需要完全控制客户端标识的服务器 |
 | `resident` | 固定的常驻身份 | 常驻身份值 | 需要多台服务器共用一条稳定、可控身份的服务器 |
 
- > **注**：V1.2 中的 `official` 模式已在 V1.3 中自动迁移为 `custom`，使用原 Emby Web 官方客户端的默认值。V1.4.4 起内置的 `none`（Emby Aggregator）与 `infuse`（Infuse 伪造）模式已移除，存量配置自动迁移为 `passthrough`。
+ > **注**：V1.2 中的 `official` 模式已在 V1.3 中自动迁移为 `custom`。自 V1.4.5 起，未修改过的迁移默认值改为 Hills Windows 客户端身份，设备名与设备 ID 按每套安装、每台上游随机生成并保持不变。V1.4.4 起内置的 `none`（Emby Aggregator）与 `infuse`（Infuse 伪造）模式已移除，存量配置自动迁移为 `passthrough`。
  >
  > **当前行为**：`custom` 模式下配置的 `User-Agent`、`X-Emby-Client`、`X-Emby-Client-Version`、`X-Emby-Device-Name`、`X-Emby-Device-Id` 会同时应用于上游登录认证、常规 API 请求、健康检查、图片代理和流媒体代理；管理面板保存后会持久化到配置文件，并在再次编辑时正确回填。`customUserAgent` 为必填项——没有 User-Agent 的自定义身份会退化成无 UA 出站请求，这正是被移除的行为。
 
@@ -685,7 +700,10 @@ upstream:
 
 ## 健康检查
 
-- 每 60 秒（可通过 `timeouts.healthInterval` 配置）对所有上游服务器**并行**执行 `GET /System/Info/Public`
+- 健康检查的基础间隔由 `timeouts.healthInterval` 设置，默认为 60 秒。离线上游在退避窗口结束后才会自动登录。
+- 401 按账号从 1 分钟翻倍至 24 小时，换设备身份不会重置。403 按身份从 1 分钟翻倍至 6 小时。已登录用户搜索或浏览时，若获准聚合的上游因 403 离线且已有一小时未尝试登录，可在后台补试一次。手动重连和测试连接可立即执行。
+- 429 优先采用 `Retry-After`（最多 24 小时），缺失时从 1 分钟翻倍至 30 分钟。网络错误和 5xx 从 15 秒翻倍至 5 分钟。
+- `timeouts.retryJitterPercent` 默认为 30。登录重试、健康检查周期和剧集清单失败重试会在基础间隔上随机增加 0 至该百分比的时间，最多多等 1 小时。启用时，同一轮健康检查的多次登录之间随机等待 0–3 秒。保存后对新计算的间隔生效。
 - Passthrough 服务器优先使用该服务器上次成功登录的 headers（持久化存储），其次使用最近捕获的客户端头，避免被 nginx 拒绝
 - 状态变化时记录日志（ONLINE → OFFLINE / OFFLINE → ONLINE）
 - 健康检查定时器在优雅关机（graceful shutdown）时自动清理
@@ -780,8 +798,9 @@ environment:
 | **上游节点** | 查看播放和图片流向，拖动左侧手柄排序，点击铃铛设置保活提醒。可添加、编辑、重连、切换聚合及配置并发上限 `maxConcurrent`。展开详情可查看观看记录或删除节点。 |
 | **当前播放** | 只读查看当前计入并发限制的播放名额：每台服务器的占用/上限，以及每个名额的用户、状态（播放中/已预留/切换中/无会话/外部播放器）、条目 ID、最后心跳与剩余有效期；每 10 秒自动刷新，可关闭 |
 | **用户管理** | 创建、编辑、启用/禁用、删除普通用户，配置可访问服务器、内容分级上限、拦截未分级内容和首页隐藏库 |
-| **网络代理** | HTTP/HTTPS 代理池管理，支持一键连通性测试 |
+| **网络代理** | HTTP/HTTPS 代理池管理，支持一键连通性测试；正在被上游使用的代理不能删除 |
 | **全局设置** | 系统名称、默认播放模式、Web 大缓存、管理员账号、超时与宽恕期配置；修改管理员用户名或密码时需验证当前密码 |
+| **备份与恢复** | 手动与定时备份、保存位置（本机目录 / S3 / WebDAV）、加密、下载、上传与恢复，见[备份与恢复](#备份与恢复) |
 | **运行日志** | 按级别、关键词或 Trace ID 筛选最近 500 条记录。点击「同一请求」查看关联日志，支持下载和清空。 |
 
 > 管理面板侧边栏底部显示当前运行版本号。对于 `spoofClient: passthrough` 的新增/编辑（无论密码还是 API Key），如果当前没有已捕获的客户端身份，管理 API 仍会保存配置，但会返回 warning，并把该上游保留为 offline，等待管理员用真实客户端登录一次后自动重试；全新部署也可改用 `custom` 模式显式定义身份。
@@ -839,6 +858,17 @@ environment:
 | PUT | `/admin/api/users/:id` | 修改普通用户 |
 | DELETE | `/admin/api/users/:id` | 删除普通用户（自动清除观看数据） |
 | POST | `/admin/api/logout` | 管理员登出 |
+| GET | `/admin/api/backup` | 备份设置、最近结果、当前任务与恢复状态（不返回密钥） |
+| PUT | `/admin/api/backup/settings` | 保存备份设置（需当前管理员密码） |
+| POST | `/admin/api/backup/test` | 测试一个保存位置能否写入、读取和删除 |
+| POST | `/admin/api/backup/run` | 立即备份到所有已启用的位置 |
+| GET | `/admin/api/backup/archives/:target` | 列出某个位置（`local` / `s3` / `webdav`）的备份 |
+| DELETE | `/admin/api/backup/archives/:target/:name` | 删除一份备份 |
+| POST | `/admin/api/backup/download` | 获取一次性下载链接（需当前管理员密码） |
+| POST / PUT | `/admin/api/backup/upload`、`/admin/api/backup/upload/:id?offset=N` | 分片上传备份文件 |
+| POST | `/admin/api/backup/restore/prepare` | 读取并检查一份备份，不改动数据 |
+| POST | `/admin/api/backup/restore/apply` | 确认恢复并重启（需当前管理员密码） |
+| DELETE | `/admin/api/backup/restore` | 取消尚未执行的恢复，或清除上次恢复的结果 |
 
 ---
 
@@ -872,9 +902,54 @@ Docker 菜单提供启停、状态、日志、管理员账号与密码修改及�
   - `captured-headers.json` — passthrough 客户端头持久化
   - `ua-library.json` — 最近采集及常驻客户端身份库
   - `themes/` — 已安装主题的资源与隔离/暂存内容
+  - `backup.json` — 备份设置（含 S3、WebDAV 凭据），不会写入备份文件
+  - `backups/` — 本机备份的默认保存目录
+  - `restore/`、`backup-work/` — 恢复与备份过程中的暂存内容
   - `emby-in-one.log` — 日志文件及其轮转备份
 
 `data/` 的实际位置可以通过配置文件顶层的 [`dataDir`](#数据目录-datadir) 键改写。
+
+---
+
+## 备份与恢复
+
+在管理面板「备份与恢复」中设置。定时备份默认关闭，备份时无需停止服务。
+
+**备份内容**：`config.yaml`、数据库（用户、观看记录、收藏、播放列表、ID 映射等）、登录令牌、客户端 UA 与已安装的主题。日志、媒体文件和备份设置本身不在其中。
+
+**保存位置**（可同时启用多个）：
+
+| 位置 | 适用 |
+|------|------|
+| 本机目录 | 默认为数据目录下的 `backups/`；也可填写已挂载的 NAS（SMB / NFS）、移动硬盘或 rclone 挂载目录的绝对路径。Docker 需先把目录映射进容器 |
+| S3 兼容存储 | AWS S3、Cloudflare R2（区域填 `auto`）、Backblaze B2、MinIO、阿里云 OSS、腾讯云 COS 等 |
+| WebDAV | Nextcloud、坚果云（使用应用密码）、群晖等；其他网盘可通过 AList、OpenList 或 `rclone serve webdav` 转接 |
+
+备份也可以直接从面板下载到电脑。S3 与 WebDAV 可使用「网络代理」中的代理。
+
+- **定时**：每 1–30 天在指定时间（服务器时区）执行，每个位置各保留最近 N 份定时备份（默认 7 份），手动备份不会自动删除。某个位置失败时自动重试，不影响其他位置。
+- **加密**：备份含有上游账号与密码。启用 S3 或 WebDAV 时必须设置备份密码（至少 8 个字符）。**请另外保存备份密码，忘记后无法在其他机器上恢复。**
+
+**恢复**：在面板中选择已有的备份，或上传备份文件，核对信息后确认。程序会先在本机备份当前数据，再重启并换入备份内容；如果无法用恢复的数据启动，会自动换回原来的数据。
+
+- 管理员账号、密码与登录状态会变为备份时的内容；端口、数据目录与备份设置保持当前机器的值。
+- Windows 上需手动重启程序后才会恢复。
+- 迁移到新机器：安装后登录面板，上传旧机器的备份并恢复即可。
+
+无法打开管理面板时，可以用命令行恢复，命令完成后重启服务生效。加密的备份会提示输入备份密码：
+
+```bash
+# 二进制部署
+cd /opt/emby-in-one
+sudo ./emby-in-one --restore /path/to/eio-backup-xxxx.tar.gz.enc
+sudo systemctl restart emby-in-one
+
+# Docker：先把备份文件放入 data/ 目录
+docker exec -it <容器名> ./emby-in-one --restore /app/data/eio-backup-xxxx.tar.gz.enc
+docker restart <容器名>
+```
+
+命令行恢复不会另外制作备份，被替换的原文件保留在 `data/restore/previous/`，确认无误后可自行删除。
 
 ---
 
@@ -922,6 +997,8 @@ Passthrough 模式下，代理需要捕获真实客户端的 UA / Device 等 Emb
 - 默认搜索宽恕期 3 秒——收到第一个服务器的结果后，最多再等 3 秒让其余服务器响应；超时服务器的数据会在后台静默补全
 - 如果上游服务器网络延迟普遍较高，可在管理面板「全局设置」或 `config.yaml` 的 `timeouts` 中调大 `searchGracePeriod`、`metadataGracePeriod`
 - `latestGracePeriod` 默认为 0（等待全部服务器），如首页"最新添加"加载慢可设为正数
+- 某台服务器在同一类列表上连续两次超时后，列表不再为它等满超时时间，结果标记为不完整；它恢复应答后自动恢复等待
+- 单个媒体库的"最新添加"在服务器响应慢或出错时，显示 10 分钟内的上一次结果
 - 查看日志中 `timeout` 或 `abort` 关键词
 - 也可适当调大 `api`（单次请求超时）和 `global`（聚合总超时）值
 
@@ -967,6 +1044,8 @@ Emby-In-One/
 │   ├── admin.js            管理面板主模块
 │   ├── admin-activity.js   上游观看活动管理
 │   ├── admin-theme.js      主题管理
+│   ├── admin-metrics.js    实时性能
+│   ├── admin-backup.js     备份与恢复
 │   ├── web/               Web 客户端、播放会话、字幕及外观模块
 │   └── vendor/            本地静态资源，含 web/libmedia/ 播放器及其 Worker/WASM
 ├── web-src/                播放器共享模块维护源，与 vendor 接线同步；不直接发布为静态目录

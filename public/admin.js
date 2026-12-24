@@ -6,6 +6,10 @@ const activityModule = typeof EIOAdminActivity === 'undefined' ? null : EIOAdmin
 const themeModule = typeof EIOAdminTheme === 'undefined' ? null : EIOAdminTheme;
 // 当前播放（只读）：快照、自动刷新与格式化都在 admin-playback.js。
 const playbackModule = typeof EIOAdminPlayback === 'undefined' ? null : EIOAdminPlayback;
+// 实时性能：轮询、差值计算与曲线都在 admin-metrics.js。
+const metricsModule = typeof EIOAdminMetrics === 'undefined' ? null : EIOAdminMetrics;
+// 备份与恢复：任务轮询、分片上传与恢复流程都在 admin-backup.js。
+const backupModule = typeof EIOAdminBackup === 'undefined' ? null : EIOAdminBackup;
 // 会话级状态的初值工厂：data() 与 clearSession() 共用同一份字面量，退出后才能
 // 精确回到“首次登录”的状态（尤其是 settings 里的口令字段），不会因为两处各写
 // 一份字面量而漂移。
@@ -16,7 +20,7 @@ function emptySettings() {
   return {
     serverName: '', resourceProfile: 'standard', logLevel: 'info', playbackMode: 'proxy', proxyImages: false, dualCache: false,
     adminUsername: '', adminPassword: '', currentPassword: '',
-    timeouts: { api: 30000, global: 15000, login: 10000, healthCheck: 10000, healthInterval: 60000, searchGracePeriod: 3000, metadataGracePeriod: 3000, latestGracePeriod: 0 }
+    timeouts: { api: 30000, global: 15000, login: 10000, healthCheck: 10000, healthInterval: 60000, retryJitterPercent: 30, searchGracePeriod: 3000, metadataGracePeriod: 3000, latestGracePeriod: 0 }
   };
 }
 function normalizeProxyImagesMode(value) {
@@ -105,19 +109,20 @@ createApp({
         {id:'ua', name:'UA 管理', icon:'fingerprint', summary:'查看采集到的客户端身份，并分配给上游节点。'},
         {id:'proxies', name:'网络代理', icon:'shield', summary:'配置 EIO 连接上游时可用的网络代理。'},
         {id:'settings', name:'全局设置', icon:'settings', section:'系统', summary:'配置系统、管理员账户和各节点的默认行为。'},
-        {id:'themes', name:'主题管理', icon:'palette', summary:'管理 Web 媒体库的主题和默认外观。'}
+        {id:'themes', name:'主题管理', icon:'palette', summary:'管理 Web 媒体库的主题和默认外观。'},
+        {id:'backup', name:'备份与恢复', icon:'database-backup', summary:'管理数据备份、定时计划与一键恢复。'}
       ],
       statusTime: '', statusError: false, statusLoading: false,
       mappingRebuildPending: false, mappingRebuildError: '', mappingRebuildSuccess: '',
       nodeSearch: '', nodeState: 'all', userSearch: '', userState: 'all',
-      stats: emptyStats(),
+      stats: emptyStats(), retryClock: Date.now(),
       upstreamList: [], proxyList: [],
       settings: emptySettings(),
       settingsLoadState: 'loading', settingsLoadedOnce: false, settingsError: '', settingsRequestID: 0,
       // 会话 epoch：clearSession 递增它，在发起时捕获的异步处理器据此把迟到的
       // 成功/失败响应一起丢弃（成功的旧 200 回写是 401 令牌校验挡不住的）。
       sessionEpoch: 0,
-      listErrors: { upstream: '', proxies: '', users: '', logs: '' },
+      listErrors: { upstream: '', proxies: '', users: '', logs: '' }, listLoaded: {},
       adminUsernameOriginal: '',   // 服务端当前的管理员用户名，用于判断这次保存是否真的改了用户名
       logs: [], isLoadingLogs: false, saveSuccess: false,
       logLevelFilter: 'ALL', logSearch: '',
@@ -137,6 +142,8 @@ createApp({
       // 主题管理只保存可序列化视图；AbortController/File 在 admin-theme.js 内部。
       themeAdmin: themeModule ? themeModule.newState() : null,
       playbackPanel: playbackModule ? playbackModule.newState() : null,
+      metricsPanel: metricsModule ? metricsModule.newState() : null,
+      backupPanel: backupModule ? backupModule.newState() : null,
     };
   },
   computed: {
@@ -182,6 +189,9 @@ createApp({
       {label:'ID 映射数', val:(this.stats.idMappings?.mappingCount ?? 0).toLocaleString(), icon:'link', bg:'bg-violet-50 text-violet-600'},
       {label:'存储引擎', val:this.stats.idMappings?.persistent ? 'SQLite' : 'Memory', icon:'database', bg:'bg-teal-50 text-teal-600'}
     ];},
+    metricsView() { return metricsModule ? metricsModule.view(this.metricsPanel) : null; },
+    backupView() { return backupModule ? backupModule.view(this.backupPanel) : null; },
+    backupDrawerOpen() { return !!(this.backupPanel && this.backupPanel.drawer && this.backupPanel.form && this.backupView); },
     filteredLogs() {
       return this.logLevelFilter === 'ALL' ? this.searchedLogs :
         this.searchedLogs.filter(entry => entry.level.toUpperCase() === this.logLevelFilter);
@@ -238,7 +248,8 @@ createApp({
     themeCanInstall() { return themeModule && this.themeAdmin ? themeModule.canInstall(this.themeAdmin) : false; }
   },
   watch: {
-    upstreamList() { this.endMove(); },
+    stats: 'scheduleRetryClock',
+    upstreamList() { this.endMove(); this.scheduleRetryClock(); },
     canMoveServer(allowed) { if (!allowed) this.endMove(); },
     currentPage(v) {
       this.endMove();
@@ -251,6 +262,8 @@ createApp({
       if (v !== 'servers') this.closeActivity();
       if (v !== 'themes') this.themeLeave();
       if (v !== 'playback') this.playbackLeave();
+      if (v !== 'dashboard') this.metricsLeave();
+      if (v !== 'backup') this.backupDo('leave');
       if (this._refreshTimer) clearTimeout(this._refreshTimer);
       this.abortRefresh();
       this._refreshTimer = setTimeout(() => { this.refresh(); this.$nextTick(() => lucide.createIcons()); }, 50);
@@ -261,7 +274,31 @@ createApp({
     if (this.$el.parentElement?.querySelector('i[data-lucide]')) lucide.createIcons();
   },
   mounted() { const t = localStorage.getItem('eio_admin_token'); if(t) this.checkAuth(t); this.$nextTick(() => lucide.createIcons()); },
+  beforeUnmount() { clearTimeout(this._retryTimer); },
   methods: {
+    scheduleRetryClock() {
+      clearTimeout(this._retryTimer);
+      this.retryClock = Date.now();
+      let next = Infinity;
+      for (const row of [...(this.stats.upstream || []), ...this.upstreamList]) {
+        const at = Date.parse(row.loginRetryNextAt);
+        if (!row.online && at > this.retryClock) next = Math.min(next, at);
+      }
+      if (Number.isFinite(next)) this._retryTimer = setTimeout(() => this.scheduleRetryClock(), Math.min(next - this.retryClock, 2147483647));
+    },
+    loginRetryText(row) {
+      if (row.online || !row.loginRetryFailures) return '';
+      const labels = {
+        unauthorized: '账号或密码被拒绝',
+        forbidden: '上游拒绝访问（账号、客户端或 IP 可能受限）',
+        'rate-limited': '上游限流',
+        unavailable: '上游暂时不可用'
+      };
+      const reason = Object.hasOwn(labels, row.loginRetryFailure) ? labels[row.loginRetryFailure] : '上游响应异常';
+      const at = Date.parse(row.loginRetryNextAt);
+      const next = at > Math.max(this.retryClock, Date.now()) ? '，下次重试 ' + new Date(at).toLocaleString() : '';
+      return reason + '，连续失败 ' + row.loginRetryFailures + ' 次' + next;
+    },
     navigateTo(id) { this.currentPage = id; this.showSidebar = false; },
     ratingLabel(value) {
       if (!value) return '不限制';
@@ -360,8 +397,11 @@ createApp({
       this.endMove();
       this.sessionEpoch++;
       this.abortRefresh();
+      // 切页的延迟刷新若在退出后才触发，会在登录页上重新开始轮询。
+      clearTimeout(this._refreshTimer); this._refreshTimer = null;
+      clearTimeout(this._retryTimer); this._retryTimer = null;
       this.settingsRequestID++;
-      this.stopUAReconnectPoll(); this.closeActivity(); this.themeReset(); this.playbackReset();
+      this.stopUAReconnectPoll(); this.closeActivity(); this.themeReset(); this.playbackReset(); this.metricsReset(); this.backupDo('reset');
       this.uaRequestID++; this.uaLoadedOnce = false; this.uaLoading = false; this.uaError = ''; this.uaRecent = []; this.uaResident = []; this.uaServers = [];
       this.uaDetail = null; this.uaSaveDialog = null; this.uaReplaceDialog = null; this.uaAssignmentDialog = null;
       this.uaPending = {}; this.aggregationPending = {};
@@ -372,7 +412,7 @@ createApp({
       this.nodeSearch = this.userSearch = ''; this.nodeState = this.userState = 'all';
       this.serverSearch = ''; this.serverState = 'all'; this.expandedServer = null; this.reorderPending = false;
       this.clientInfo = null;
-      this.listErrors = { upstream: '', proxies: '', users: '', logs: '' };
+      this.listErrors = { upstream: '', proxies: '', users: '', logs: '' }; this.listLoaded = {};
       this.userLibraryGroups = []; this.adminLibraryGroups = []; this.adminHomeError = '';
       this.adminHomeOpen = false; this.libraryGroupsLoading = false;
       // 表单态属于上一会话：留着口令或上次编辑的行，等于把它交给下一位管理员。
@@ -418,7 +458,7 @@ createApp({
     refresh(verifiedStatus) {
       this.abortRefresh();
       const signal = this.refreshSignal();
-      if(this.currentPage === 'dashboard') this.refreshDashboard(signal, verifiedStatus);
+      if(this.currentPage === 'dashboard') { this.refreshDashboard(signal, verifiedStatus); this.metricsRefresh(); }
       if(this.currentPage === 'servers') this.refreshServers(signal);
       if(this.currentPage === 'users') this.refreshUsers(signal);
       if(this.currentPage === 'proxies') this.refreshProxies(signal);
@@ -426,6 +466,7 @@ createApp({
       if(this.currentPage === 'settings' || this.currentPage === 'servers') this.refreshSettings(signal);
       if(this.currentPage === 'themes') this.themeRefresh();
       if(this.currentPage === 'playback') this.playbackRefresh();
+      if(this.currentPage === 'backup') this.backupRefresh();
       if(this.currentPage === 'logs') this.refreshLogs(signal);
       if(this.currentPage === 'ua') this.refreshUAs(signal);
     },
@@ -487,12 +528,17 @@ createApp({
       try {
         const list = await this.api('/admin/api/' + path, { signal });
         if (this.staleSession(epoch) || signal?.aborted) return;
-        this[field] = list; this.listErrors[errorKey] = '';
+        this[field] = list; this.listErrors[errorKey] = ''; this.listLoaded[errorKey] = true;
       } catch(e) {
         if (this.staleSession(epoch) || signal?.aborted || this.isAbort(e)) return;
         this.listErrors[errorKey] = e.message || errorText;
       }
       this.$nextTick(() => lucide.createIcons());
+    },
+    // 首次成功加载前不能说“没有数据”：数据可能只是还没到，或加载失败。
+    listEmptyText(key, emptyText) {
+      if (this.listLoaded[key]) return emptyText;
+      return this.listErrors[key] ? '暂无数据' : '正在加载…';
     },
     refreshUpstream(signal) {
       return this.refreshList('upstream', 'upstreamList', 'upstream', '加载服务器列表失败', signal);
@@ -570,7 +616,7 @@ createApp({
         // 改密会吊销包括本次会话在内的全部令牌，下一个请求必然 401：保存成功
         // 后立刻回登录页，而不是先显示“保存成功”再静默失效。
         if (passwordChanged) { this.forceLogout('密码已修改，请使用新密码重新登录'); return; }
-        this.saveSuccess = true;
+        this.saveSuccess = true; this.$nextTick(() => lucide.createIcons());
         setTimeout(()=>this.saveSuccess=false,3000);
       } catch(e) {
         if (this.staleSession(epoch)) return; // 会话已结束（含 401 已提示过期），不再二次报错
@@ -625,7 +671,11 @@ createApp({
     playbackModeLabel(mode) {
       return ({ proxy: '中转模式', direct: '直连模式', redirect: '302 重定向模式' })[mode] || '未知模式';
     },
-    getProxyName(id) { return id ? this.proxyList.find(x => x.id === id)?.name || '代理不可用' : '不使用'; },
+    getProxyName(id) {
+      if (!id) return '不使用';
+      const p = this.proxyList.find(x => x.id === id);
+      return p ? p.name : (this.listLoaded.proxies ? '代理已删除' : '未知');
+    },
     openAddServer() { this.openServerForm(null); },
     editServer(s) { this.openServerForm(s); },
     // 列表行同时携带只读运行状态（loginRetryFailure、activity、常驻 UA 元数据
@@ -808,6 +858,18 @@ createApp({
       if (!themeModule || !this.themeAdmin) return Promise.resolve();
       return themeModule.refreshThemes(this.themeAdmin, { api: (path, opts) => this.api(path, opts) });
     },
+    // --- 实时性能（逻辑在 admin-metrics.js） --------------------------------
+    metricsOptions() { return { api: (path, opts) => this.api(path, opts), confirm: message => confirm(message) }; },
+    metricsRefresh() { return metricsModule ? metricsModule.refresh(this.metricsPanel, this.metricsOptions()) : Promise.resolve(); },
+    metricsLeave() { if (metricsModule) metricsModule.leave(this.metricsPanel); },
+    metricsReset() { if (metricsModule) metricsModule.reset(this.metricsPanel); },
+    metricsHover(event) { if (metricsModule) metricsModule.hover(this.metricsPanel, event); },
+    metricsUnhover() { if (metricsModule) metricsModule.unhover(this.metricsPanel); },
+    metricsChoose(answer) { return metricsModule ? metricsModule.choose(this.metricsPanel, answer, this.metricsOptions()) : Promise.resolve(); },
+    backupDo(action, ...args) { return backupModule ? backupModule[action](this.backupPanel, ...args) : Promise.resolve(); },
+    backupRefresh() { return this.backupDo('refresh', { api: (path, opts) => this.api(path, opts), confirm: message => confirm(message), signedOut: message => this.forceLogout(message) }); },
+    backupFile(event) { const file = event.target.files[0]; event.target.value = ''; return this.backupDo('upload', file); },
+    metricsRestart() { return metricsModule ? metricsModule.restart(this.metricsPanel, this.metricsOptions()) : Promise.resolve(); },
     // --- 当前播放（只读，逻辑在 admin-playback.js） ------------------------
     playbackRefresh() {
       if (!playbackModule || !this.playbackPanel) return Promise.resolve();

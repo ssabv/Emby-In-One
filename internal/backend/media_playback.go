@@ -155,8 +155,12 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if err != nil {
-			if reqCtx != nil && reqCtx.PlaybackNegotiation != nil {
-				if writePreparationError(w, err) {
+			// An unusable answer from one copy must not stop the others, unless
+			// it is the copy the user selected; local refusals (capacity, identity) still end the request.
+			status, _ := preparationErrorStatus(err)
+			sibling := index != requiredIndex && len(instances) > 1 && status == http.StatusBadGateway
+			if reqCtx != nil && reqCtx.PlaybackNegotiation != nil && !sibling {
+				if a.refusePlaybackInfo(w, r, inst.ServerID, inst.OriginalID, err) {
 					releaseSlot()
 					return
 				}
@@ -179,10 +183,14 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, raw := range asItems(map[string]any{"Items": data["MediaSources"]}) {
 			mediaSource := cloneCatalogRawMap(raw)
+			version := mediaSourceVersionOf(raw)
 			annotateMediaSource(mediaSource, inst.Client)
 			if err := a.captureStrictPlaybackFields(r, mediaSource, inst.Client, inst.OriginalID); err != nil {
+				if index != requiredIndex && len(instances) > 1 {
+					continue
+				}
 				releaseSlot()
-				writePreparationError(w, err)
+				a.refusePlaybackInfo(w, r, inst.ServerID, inst.OriginalID, err)
 				return
 			}
 			originalMSID, _ := mediaSource["Id"].(string)
@@ -205,7 +213,10 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if directURL, ok := mediaSource["DirectStreamUrl"].(string); ok && directURL != "" {
-				plan := planPlaybackStreamForMode(r, mediaSource, directURL, inst.Client, inst.OriginalID, playbackMode)
+				plan := planPlaybackStreamForMode(r, mediaSource, directURL, inst.Client, inst.OriginalID, playbackMode, version)
+				if plan.resourceURL == "" {
+					a.logDroppedPlaybackField(r, inst.Client, inst.OriginalID, directStreamField, directURL, version)
+				}
 				if plan.handoff != relayResource {
 					plan.session = playbackStringField(data, "PlaySessionId")
 					plan.reservedServer = resolved.ServerID
@@ -226,10 +237,13 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 			} else if a.Logger != nil && playbackMode != "proxy" {
 				a.Logger.Infof("playback_plan trace=%s server=%s mode=%s target=missing-direct-url transcode=%t", playbackTraceID(r), inst.ServerID, playbackMode, playbackStringField(mediaSource, "TranscodingUrl") != "")
 			}
+			if playbackMode == "proxy" && (reqCtx == nil || reqCtx.PlaybackNegotiation == nil) {
+				directStreams = append(directStreams, takeVersionResourceFields(mediaSource, inst.Client, inst.OriginalID, version)...)
+			}
 			if transcodingURL, ok := mediaSource["TranscodingUrl"].(string); ok && transcodingURL != "" {
 				if playbackMode != "proxy" {
-					plan := planPlaybackStreamForMode(r, mediaSource, transcodingURL, inst.Client, inst.OriginalID, playbackMode)
-					plan.field = "TranscodingUrl"
+					plan := planPlaybackStreamForMode(r, mediaSource, transcodingURL, inst.Client, inst.OriginalID, playbackMode, version)
+					plan.field = transcodingField
 					directStreams = append(directStreams, plan)
 				} else {
 					delete(mediaSource, "TranscodingUrl")
@@ -275,17 +289,17 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 					// the HTTP-protocol Path field. Proof: the identical controlled
 					// planner. Failure: an unproven Path is only removed (it is not a
 					// media fallback, so it never sets EioDirectStreamUnavailable).
-					plan := planPlaybackStreamForMode(r, mediaSource, msPath, inst.Client, inst.OriginalID, playbackMode)
+					plan := planPlaybackStreamForMode(r, mediaSource, msPath, inst.Client, inst.OriginalID, playbackMode, version)
 					plan.field = playbackPathField
 					directStreams = append(directStreams, plan)
 				}
 			}
 			if playbackMode != "proxy" {
 				for _, stream := range asItems(map[string]any{"Items": mediaSource["MediaStreams"]}) {
-					if deliveryURL := playbackStringField(stream, "DeliveryUrl"); deliveryURL != "" {
-						plan := planPlaybackStreamForMode(r, mediaSource, deliveryURL, inst.Client, inst.OriginalID, playbackMode)
+					if deliveryURL := playbackStringField(stream, subtitleDeliveryField); deliveryURL != "" {
+						plan := planPlaybackStreamForMode(r, mediaSource, deliveryURL, inst.Client, inst.OriginalID, playbackMode, version)
 						plan.target = stream
-						plan.field = "DeliveryUrl"
+						plan.field = subtitleDeliveryField
 						directStreams = append(directStreams, plan)
 					}
 				}
@@ -374,14 +388,14 @@ func (a *App) handlePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 	if reqCtx != nil && reqCtx.PlaybackNegotiation != nil {
 		if err := a.registerStrictPlaybackFields(r, allMediaSources); err != nil {
 			releaseSlot()
-			writePreparationError(w, err)
+			a.refusePlaybackInfo(w, r, resolved.ServerID, resolved.OriginalID, err)
 			return
 		}
 	}
 	allMediaSources = privacyPlaybackMediaSources(r, allMediaSources, r.PathValue("itemId"))
 	if err := a.commitPlaybackNegotiation(r, allMediaSources); err != nil {
 		releaseSlot()
-		if !writePreparationError(w, err) {
+		if !a.refusePlaybackInfo(w, r, resolved.ServerID, resolved.OriginalID, err) {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"kind": "playback-negotiation-failed"})
 		}
 		return
