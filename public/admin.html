@@ -439,7 +439,7 @@
       <section class="card p-4 md:p-5 flex flex-wrap items-center justify-between gap-4" aria-label="ID 映射维护">
         <div>
           <h3 class="font-semibold">ID 映射数据库</h3>
-          <p class="text-sm text-slate-500 mt-1">重置并压缩数据库；会清空持久化 ID 映射并创建备份，观看进度及其他本地数据会保留，客户端旧缓存 ID 可能失效需刷新。</p>
+          <p class="text-sm text-slate-500 mt-1">重建 ID 映射并创建备份；收藏、观看进度、偏好与本地列表会按物理条目重键保留，客户端旧缓存 ID 可能失效需刷新。</p>
           <p v-if="mappingRebuildError" role="alert" class="text-sm text-red-600 mt-2">{{ mappingRebuildError }}</p>
           <p v-else-if="mappingRebuildSuccess" role="status" class="text-sm text-green-700 mt-2">{{ mappingRebuildSuccess }}</p>
         </div>

@@ -205,6 +205,7 @@ func (s *IDStore) staleSessionMappings(cutoff int64) ([]idMappingCandidate, erro
 // deleted.
 func (s *IDStore) collectSessionMappings(candidates []idMappingCandidate, ttl time.Duration) (int, error) {
 	cutoff := time.Now().Add(-ttl).Unix()
+	s.waitForRebuild()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
