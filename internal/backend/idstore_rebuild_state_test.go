@@ -149,6 +149,116 @@ func TestRekeyPersistentIDStateRollsBackEarlierTableOnLaterFailure(t *testing.T)
 	}
 }
 
+func TestTolerantRekeyUsesNewestRevisionAndPreservesWinnerMetadata(t *testing.T) {
+	ids, err := NewIDStore(t.TempDir(), nil, "server-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ids.Close() }()
+	watch, err := NewWatchStore(ids.DB(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ids.DB().withWriteTx(func() error {
+		if err := ids.DB().execParams("INSERT INTO user_watch_progress (proxy_user_id, virtual_item_id, server_id, original_item_id, item_type, series_virtual_id, series_original_id, name, provider_tmdb, played, played_revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", "u", "old-a", "server-a", "orig-a", "Episode", "series-a", "series-a-original", "winner", "tmdb-winner", 0, 8); err != nil {
+			return err
+		}
+		if err := ids.DB().execParams("INSERT INTO user_watch_progress (proxy_user_id, virtual_item_id, server_id, original_item_id, item_type, series_virtual_id, series_original_id, name, provider_tmdb, played, played_revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", "u", "old-b", "server-a", "orig-b", "Episode", "series-b", "series-b-original", "stale", "tmdb-stale", 1, 3); err != nil {
+			return err
+		}
+		if err := ids.DB().execParams("INSERT INTO user_item_preferences (proxy_user_id, virtual_item_id, hide_from_resume, hide_revision) VALUES (?, ?, ?, ?)", "u", "old-a", 0, 8); err != nil {
+			return err
+		}
+		return ids.DB().execParams("INSERT INTO user_item_preferences (proxy_user_id, virtual_item_id, hide_from_resume, hide_revision) VALUES (?, ?, ?, ?)", "u", "old-b", 1, 3)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mappings := []idRebuildStateMapping{
+		{OldVirtualID: "old-a", ServerID: "server-a", OriginalID: "orig-a", NewVirtualID: "target", Primary: true},
+		{OldVirtualID: "old-b", ServerID: "server-a", OriginalID: "orig-b", NewVirtualID: "target", Primary: true},
+		{OldVirtualID: "series-a", ServerID: "server-a", OriginalID: "series-a-original", NewVirtualID: "new-series-a", Primary: true},
+		{OldVirtualID: "series-b", ServerID: "server-a", OriginalID: "series-b-original", NewVirtualID: "new-series-b", Primary: true},
+	}
+	if err := ids.DB().withWriteTx(func() error {
+		_, err := rekeyPersistentIDStateInTransactionWithOptions(ids.DB(), mappings, true)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	progress, err := watch.GetProgress("u", "target")
+	if err != nil || progress == nil {
+		t.Fatalf("progress=%#v err=%v", progress, err)
+	}
+	if progress.Played || progress.PlayedRevision != 8 || progress.Name != "winner" || progress.ProviderTmdb != "tmdb-winner" || progress.SeriesVirtualID != "new-series-a" || progress.SeriesOriginalID != "series-a-original" {
+		t.Fatalf("newest row did not win: %#v", progress)
+	}
+	prefs, err := watch.GetItemPreferences("u", []string{"target"})
+	if err != nil || prefs["target"].HideFromResume || prefs["target"].HideRevision != 8 {
+		t.Fatalf("preference=%#v err=%v", prefs, err)
+	}
+}
+
+func TestTolerantRekeyNewerTrueAndEqualRevisionTie(t *testing.T) {
+	ids, err := NewIDStore(t.TempDir(), nil, "server-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ids.Close() }()
+	watch, err := NewWatchStore(ids.DB(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ids.DB().withWriteTx(func() error {
+		rows := []struct {
+			user, id, name   string
+			played, revision int
+		}{
+			{"newer", "old-c", "older-false", 0, 2}, {"newer", "old-d", "newer-true", 1, 9},
+			{"tie", "old-e", "tie-first", 0, 5}, {"tie", "old-f", "tie-second", 1, 5},
+		}
+		for _, row := range rows {
+			if err := ids.DB().execParams("INSERT INTO user_watch_progress (proxy_user_id, virtual_item_id, server_id, original_item_id, item_type, name, played, played_revision) VALUES (?, ?, 'server-a', ?, 'Episode', ?, ?, ?)", row.user, row.id, row.id, row.name, row.played, row.revision); err != nil {
+				return err
+			}
+		}
+		for _, row := range []struct {
+			user, id       string
+			hide, revision int
+		}{{"newer", "old-c", 0, 2}, {"newer", "old-d", 1, 9}} {
+			if err := ids.DB().execParams("INSERT INTO user_item_preferences (proxy_user_id, virtual_item_id, hide_from_resume, hide_revision) VALUES (?, ?, ?, ?)", row.user, row.id, row.hide, row.revision); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mappings := []idRebuildStateMapping{
+		{OldVirtualID: "old-c", ServerID: "server-a", OriginalID: "old-c", NewVirtualID: "newer-target", Primary: true},
+		{OldVirtualID: "old-d", ServerID: "server-a", OriginalID: "old-d", NewVirtualID: "newer-target", Primary: true},
+		{OldVirtualID: "old-e", ServerID: "server-a", OriginalID: "old-e", NewVirtualID: "tie-target", Primary: true},
+		{OldVirtualID: "old-f", ServerID: "server-a", OriginalID: "old-f", NewVirtualID: "tie-target", Primary: true},
+	}
+	if err := ids.DB().withWriteTx(func() error {
+		_, err := rekeyPersistentIDStateInTransactionWithOptions(ids.DB(), mappings, true)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	newer, err := watch.GetProgress("newer", "newer-target")
+	if err != nil || newer == nil || !newer.Played || newer.PlayedRevision != 9 || newer.Name != "newer-true" {
+		t.Fatalf("newer true did not win: %#v err=%v", newer, err)
+	}
+	prefs, err := watch.GetItemPreferences("newer", []string{"newer-target"})
+	if err != nil || !prefs["newer-target"].HideFromResume || prefs["newer-target"].HideRevision != 9 {
+		t.Fatalf("newer hide=true did not win: %#v err=%v", prefs, err)
+	}
+	tied, err := watch.GetProgress("tie", "tie-target")
+	if err != nil || tied == nil || tied.Played || tied.PlayedRevision != 5 || tied.Name != "tie-first" {
+		t.Fatalf("equal revision tie was not deterministic: %#v err=%v", tied, err)
+	}
+}
+
 func dbInsertRebuildStateFixture(db *sqliteDB, episode, series, inventoryEpisode string) error {
 	return db.withWriteTx(func() error {
 		if episode != "" {

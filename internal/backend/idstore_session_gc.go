@@ -204,6 +204,8 @@ func (s *IDStore) staleSessionMappings(cutoff int64) ([]idMappingCandidate, erro
 // store lock so a concurrent resolve cannot re-register a row that is being
 // deleted.
 func (s *IDStore) collectSessionMappings(candidates []idMappingCandidate, ttl time.Duration) (int, error) {
+	finishRebuildOperation := s.beginRebuildOperation()
+	defer finishRebuildOperation()
 	cutoff := time.Now().Add(-ttl).Unix()
 	s.waitForRebuild()
 	s.mu.Lock()

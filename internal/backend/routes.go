@@ -1,6 +1,9 @@
 package backend
 
-import "net/http"
+import (
+	"net/http"
+	"strings"
+)
 
 func (a *App) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -109,5 +112,31 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("GET /{$}", a.handleRoot)
 	mux.HandleFunc("/", a.withContext(a.requireAuth(a.handleFallbackProxy)))
 
-	return a.bodyLimitMiddleware(a.loggingMiddleware(a.prefixCompatMiddleware(a.corsMiddleware(mux))))
+	handler := a.bodyLimitMiddleware(a.loggingMiddleware(a.prefixCompatMiddleware(a.corsMiddleware(mux))))
+	return a.rebuildBarrierMiddleware(handler)
+}
+
+func (a *App) rebuildBarrierMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/admin/api/id-mappings/rebuild" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if isStreamDataRequest(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		finish := a.IDStore.beginRebuildOperation()
+		defer finish()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isStreamDataRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	path := r.URL.Path
+	return strings.HasPrefix(path, "/Videos/") || strings.HasPrefix(path, "/Audio/") ||
+		strings.HasPrefix(path, "/videos/") || strings.HasPrefix(path, "/audio/")
 }
