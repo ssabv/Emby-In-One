@@ -14,7 +14,7 @@ function emptyStats() {
 }
 function emptySettings() {
   return {
-    serverName: '', resourceProfile: 'standard', playbackMode: 'proxy', proxyImages: false, dualCache: false,
+    serverName: '', resourceProfile: 'standard', logLevel: 'info', playbackMode: 'proxy', proxyImages: false, dualCache: false,
     adminUsername: '', adminPassword: '', currentPassword: '',
     timeouts: { api: 30000, global: 15000, login: 10000, healthCheck: 10000, healthInterval: 60000, searchGracePeriod: 3000, metadataGracePeriod: 3000, latestGracePeriod: 0 }
   };
@@ -516,6 +516,7 @@ createApp({
         this.settings = {
           ...this.settings, ...s, adminPassword: '', currentPassword: '', timeouts: s.timeouts || this.settings.timeouts,
           playbackMode: s.playbackMode || 'proxy', proxyImages: s.proxyImages === true, dualCache: s.dualCache === true,
+          logLevel: s.logLevel || 'info',
         };
         this.adminUsernameOriginal = s.adminUsername || '';
         this.settingsLoadedOnce = true;
@@ -534,6 +535,7 @@ createApp({
       const payload = {
         serverName: this.settings.serverName,
         resourceProfile: this.settings.resourceProfile,
+        logLevel: this.settings.logLevel,
         playbackMode: this.settings.playbackMode,
         proxyImages: this.settings.proxyImages === true,
         dualCache: this.settings.dualCache === true,
